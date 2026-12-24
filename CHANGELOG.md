@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Renamed the repository to Kindle Suite. The converter still uses `./setup` and `./run` at the repository root.
+- Added Kindle Brief for EPUB news editions with local forecasts, article history and optional email delivery.
+
 ## 0.2.0
 
 - Replaced the graphical page with a basic command-line style interface.
