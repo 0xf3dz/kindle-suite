@@ -1,0 +1,131 @@
+title: "The Daily Brief"
+timezone: "Australia/Brisbane"
+default_max_age_hours: 36
+total_word_budget: 7500
+dedupe_jaccard_threshold: 0.55
+
+weather:
+  enabled: true
+  provider: "bom"
+  location_name: "Redcliffe, QLD"
+  bom_area: "QLD_PT148"
+  latitude: -27.23
+  longitude: 153.11
+  timezone: "Australia/Brisbane"
+
+surf:
+  enabled: true
+  title: "Surf — Sunshine Coast"
+  timezone: "Australia/Brisbane"
+  spots:
+    - name: "Alexandra Headland"
+      latitude: -26.6708
+      longitude: 153.1128
+    - name: "Moffat Point"
+      latitude: -26.7885
+      longitude: 153.1444
+    - name: "The Bluff"
+      latitude: -26.6747
+      longitude: 153.1157
+    - name: "Happys"
+      latitude: -26.8058
+      longitude: 153.1387
+
+sections:
+  - id: "aus-qld"
+    title: "Australia & Queensland"
+    mode: "lead"
+    dedupe_headlines: true
+    max_items: 16
+    lead_max_words: 85
+    feeds:
+      - name: "ABC News"
+        url: "https://www.abc.net.au/news/feed/51120/rss.xml"
+        max_items: 3
+      - name: "The Guardian Australia"
+        url: "https://www.theguardian.com/australia-news/rss"
+        max_items: 3
+      - name: "SBS News"
+        url: "https://www.sbs.com.au/news/topic/australia/feed"
+        max_items: 3
+      - name: "The Guardian Queensland"
+        url: "https://www.theguardian.com/australia-news/queensland/rss"
+        max_items: 3
+      - name: "Brisbane Times Queensland"
+        url: "https://www.brisbanetimes.com.au/rss/national/queensland.xml"
+        max_items: 3
+      - name: "9News"
+        url: "https://news.google.com/rss/search?q=site:9news.com.au&hl=en-AU&gl=AU&ceid=AU:en"
+        max_items: 2
+      - name: "Moreton Bay Council"
+        url: "https://news.google.com/rss/search?q=site:moretonbay.qld.gov.au+OR+%22City+of+Moreton+Bay%22&hl=en-AU&gl=AU&ceid=AU:en"
+        max_items: 2
+      - name: "Moreton Bay & Redcliffe"
+        url: "https://news.google.com/rss/search?q=%22Moreton+Bay%22+OR+Redcliffe&hl=en-AU&gl=AU&ceid=AU:en"
+        max_items: 2
+
+  - id: "luxembourg"
+    title: "Luxembourg"
+    mode: "lead"
+    dedupe_headlines: true
+    max_items: 8
+    lead_max_words: 85
+    feeds:
+      - name: "Luxembourg Times"
+        url: "https://news.google.com/rss/search?q=site:luxtimes.lu+when:3d&hl=en-GB&gl=GB&ceid=GB:en"
+        max_items: 4
+      - name: "L'essentiel"
+        url: "https://partner-feeds.lessentiel.lu/rss/lessentiel-fr/luxembourg"
+        max_items: 4
+
+  - id: "italy"
+    title: "Italy"
+    mode: "lead"
+    dedupe_headlines: true
+    max_items: 6
+    lead_max_words: 85
+    feeds:
+      - name: "Il Post"
+        url: "https://www.ilpost.it/italia/feed/"
+        max_items: 3
+      - name: "Il Sole 24 Ore"
+        url: "https://www.ilsole24ore.com/rss/italia.xml"
+        max_items: 3
+
+  - id: "financial-times"
+    title: "Financial Times"
+    mode: "lead"
+    dedupe_headlines: true
+    max_items: 10
+    lead_max_words: 85
+    feeds:
+      - name: "FT International"
+        url: "https://www.ft.com/rss/home"
+        max_items: 5
+      - name: "FT Markets"
+        url: "https://www.ft.com/markets?format=rss"
+        max_items: 5
+
+  - id: "ai-news"
+    title: "AI News"
+    mode: "full_rss"
+    max_items: 1
+    max_words_per_item: 4500
+    feeds:
+      - name: "Latent Space AI News"
+        url: "https://latent.space/feed"
+        url_contains: "/p/ainews-"
+        max_age_hours: 72
+        max_items: 1
+        stop_before_heading: "AI Reddit Recap"
+
+  - id: "long-reads"
+    title: "Long Reads"
+    mode: "full_web"
+    max_items: 2
+    max_words_per_item: 2000
+    feeds:
+      - name: "Rest of World"
+        url: "https://restofworld.org/feed/latest/"
+        max_age_hours: 72
+        max_items: 2

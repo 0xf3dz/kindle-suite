@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+state.json
+*.log
+out/
+*.epub
+.DS_Store
