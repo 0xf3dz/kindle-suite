@@ -1,0 +1,29 @@
+name: Check Kindle Brief
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: kindle-brief
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Build a preview without delivery
+        run: |
+          uv run --locked kindle-brief build --dry-run --out out/preview.epub
+          unzip -t out/preview.epub
