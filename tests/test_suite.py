@@ -1,0 +1,137 @@
+import asyncio
+import os
+import subprocess
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager
+from email import message_from_bytes, policy
+from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+from xml.etree import ElementTree
+from zipfile import ZipFile
+
+import yaml
+from aiosmtpd.smtp import SMTP
+from playwright.sync_api import sync_playwright
+
+import app
+from brief.config import load_config
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Feed(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/rss+xml')
+        self.end_headers()
+        published = formatdate(usegmt=True)
+        self.wfile.write(f'''<rss version="2.0"><channel><title>Local news</title>
+          <item><title>Storms off the coast</title><link>https://example.org/storm</link>
+          <pubDate>{published}</pubDate>
+          <description>Strong winds. Get our breaking news email , free app or daily news podcast</description></item>
+          <item><title>Same report</title><link>https://example.org/storm?utm_source=test</link>
+          <pubDate>{published}</pubDate></item>
+        </channel></rss>'''.encode())
+
+
+@contextmanager
+def serve(server):
+    with server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}'
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class Inbox:
+    def __init__(self):
+        self.messages = []
+
+    async def handle_DATA(self, server, session, envelope):
+        self.messages.append(message_from_bytes(envelope.content, policy=policy.default))
+        return '250 OK'
+
+
+class Suite(unittest.TestCase):
+    def test_publication_config(self):
+        cfg = load_config(ROOT / 'kindle-brief/sources.yaml')
+        ids = [section.id for section in cfg.sections]
+        self.assertTrue(ids)
+        self.assertEqual(len(set(ids)), len(ids))
+        for section in cfg.sections:
+            self.assertTrue(section.feeds)
+            self.assertGreater(section.max_items, 0)
+
+    def test_brief_to_mail_and_kindle(self):
+        asyncio.run(self.with_inbox())
+
+    async def with_inbox(self):
+        inbox = Inbox()
+        loop = asyncio.get_running_loop()
+        async with await loop.create_server(lambda: SMTP(inbox), '127.0.0.1', 0) as smtp:
+            with tempfile.TemporaryDirectory() as tmp:
+                await asyncio.to_thread(self.exercise, Path(tmp), smtp.sockets[0].getsockname()[1], inbox)
+
+    def exercise(self, folder, port, inbox):
+        # No inherited SMTP configuration or production state. The CLI loads .env from cwd.
+        env = dict(PATH=os.environ['PATH'], SMTP_HOST='127.0.0.1', SMTP_PORT=str(port),
+                   SMTP_FROM='sender@example.org', KINDLE_EMAIL='device@example.org', NO_PROXY='*')
+        book = folder / 'paper.epub'
+        history = folder / 'state.json'
+        with serve(ThreadingHTTPServer(('127.0.0.1', 0), Feed)) as url:
+            config = {'title': 'Test Gazette', 'sections': [{'id': 'local', 'title': 'Local',
+                      'mode': 'lead', 'feeds': [{'name': 'Wire', 'url': url}]}]}
+            (folder / 'sources.yaml').write_text(yaml.safe_dump(config))
+            command = ['kindle-brief', 'run', '--out', book.name]
+            subprocess.run([*command, '--dry-run'], cwd=folder, env=env, check=True, timeout=30)
+            self.assertTrue(book.exists())
+            self.assertFalse(history.exists())
+            self.assertFalse(inbox.messages)
+            subprocess.run(command, cwd=folder, env=env, check=True, timeout=30)
+            before = history.read_bytes()
+            subprocess.run(command, cwd=folder, env=env, check=True, timeout=30)
+            self.assertEqual(history.read_bytes(), before)
+        self.assertEqual(len(inbox.messages), 1)
+        attachment, = inbox.messages[0].iter_attachments()
+        self.assertEqual(attachment.get_payload(decode=True), book.read_bytes())
+        with ZipFile(book) as archive:
+            self.assertIsNone(archive.testzip())
+            for name in archive.namelist():
+                if name.endswith(('.xml', '.xhtml', '.ncx', '.opf')):
+                    ElementTree.fromstring(archive.read(name))
+            front = ElementTree.fromstring(archive.read('EPUB/00_front.xhtml'))
+            link = front.find('.//{*}a').get('href')
+            article = ElementTree.fromstring(archive.read('EPUB/' + link))
+            text = ''.join(article.itertext())
+            self.assertIn('Strong winds.', text)
+            self.assertNotIn('Same report', text)
+            self.assertNotIn('free app', text)
+        output = folder / 'books'
+        with patch.multiple(app, OUTPUT_DIR=output, INDEX_FILE=output / 'imports.json'):
+            server = app.ConverterServer(('127.0.0.1', 0), app.Handler, '127.0.0.1', app.DEFAULT_CONVERTER)
+            with serve(server) as address, sync_playwright() as pw:
+                browser = pw.chromium.launch(channel='chrome')
+                page = browser.new_page()
+                page.goto(address)
+                bad = page.request.post(address + '/api/convert?filename=bad.epub', data=b'not a zip')
+                self.assertEqual(bad.status, 400)
+                self.assertEqual(page.request.get(address + '/api/imports').json()['imports'], [])
+                with page.expect_file_chooser() as picker:
+                    page.keyboard.press('Enter')
+                picker.value.set_files(str(book))
+                page.locator('#result').wait_for(timeout=90000)
+                kindle = page.locator('#kindleUrl').inner_text()
+                page.locator('#importView .back').click()
+                page.locator('#importsCommand').click()
+                self.assertEqual(page.locator('#imports .address').inner_text(), kindle)
+                response = page.request.get(kindle)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.body()[60:68], b'BOOKMOBI')
+                browser.close()

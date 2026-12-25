@@ -13,6 +13,13 @@ dependencies = [
     "trafilatura>=2.0.0",
 ]
 
+[dependency-groups]
+checks = [
+    "aiosmtpd==1.4.6",
+    "playwright==1.56.0",
+    "ruff==0.14.10",
+]
+
 [project.scripts]
 kindle-brief = "brief.cli:main"
 
