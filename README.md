@@ -53,7 +53,12 @@ gh run list --workflow review.yml --status failure
 gh run rerun RUN_ID --failed
 gh run watch RUN_ID --exit-status
 ```
-Changes to `.github/workflows/`, `scripts/checks.Dockerfile`, `kindle-brief/pyproject.toml` or `kindle-brief/uv.lock` require owner inspection before clearance.
+
+The owner must inspect changes to these files before clearance:
+- `.github/workflows/`
+- `scripts/submit.py` and `scripts/publish.py`
+- `scripts/checks.Dockerfile`
+- `kindle-brief/pyproject.toml` and `kindle-brief/uv.lock`
 Only the owner may grant clearance with `git config --local suite.workflowClearance "$(git rev-parse HEAD)"`.
 The key protects the submission process from branch code in Docker. The owner of this Mac and repository remains trusted.
 

@@ -34,7 +34,7 @@ class Review(unittest.TestCase):
             self.assertEqual(api.call_args.kwargs['state'], 'success')
 
     def test_workflow_push_needs_current_clearance(self):
-        for name in ('.github/workflows/new.yml', 'scripts/checks.Dockerfile',
+        for name in ('.github/workflows/new.yml', 'scripts/checks.Dockerfile', 'scripts/submit.py', 'scripts/publish.py',
                      'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock'):
             paths = f'app.py\0{name}\0'.encode()
             for previous in ('', 'old'):

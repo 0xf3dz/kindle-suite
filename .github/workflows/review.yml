@@ -35,4 +35,4 @@ jobs:
           PUBLIC_KEY: ${{ vars.COLD_REVIEW_PUBLIC_KEY }}
           RECEIPT: ${{ inputs.receipt }}
           SIGNATURE: ${{ inputs.signature }}
-        run: python3 scripts/publish.py
+        run: python3 -I scripts/publish.py

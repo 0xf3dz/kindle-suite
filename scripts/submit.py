@@ -30,11 +30,12 @@ def require_text(stats):
 
 RECIPE = 'scripts/checks.Dockerfile'
 BUILD_INPUTS = (RECIPE, 'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock')
+TRUSTED_PATHS = (*BUILD_INPUTS, 'scripts/submit.py', 'scripts/publish.py')
 
 
 def require_workflow_clearance(paths, approved, head):
     for path in paths.decode().split('\0'):
-        if (path.startswith('.github/workflows/') or path in BUILD_INPUTS) and approved != head:
+        if (path.startswith('.github/workflows/') or path in TRUSTED_PATHS) and approved != head:
             raise SystemExit(f'Owner clearance required before push: {path}')
 
 
