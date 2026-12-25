@@ -75,7 +75,7 @@ class Suite(unittest.TestCase):
     async def with_inbox(self):
         inbox = Inbox()
         loop = asyncio.get_running_loop()
-        async with await loop.create_server(lambda: SMTP(inbox), '127.0.0.1', 0) as smtp:
+        async with await loop.create_server(lambda: SMTP(inbox, hostname='localhost'), '127.0.0.1', 0) as smtp:
             with tempfile.TemporaryDirectory() as tmp:
                 await asyncio.to_thread(self.exercise, Path(tmp), smtp.sockets[0].getsockname()[1], inbox)
 
@@ -115,9 +115,10 @@ class Suite(unittest.TestCase):
             self.assertNotIn('free app', text)
         output = folder / 'books'
         with patch.multiple(app, OUTPUT_DIR=output, INDEX_FILE=output / 'imports.json'):
-            server = app.ConverterServer(('127.0.0.1', 0), app.Handler, '127.0.0.1', app.DEFAULT_CONVERTER)
+            server = app.ConverterServer(('127.0.0.1', 0), app.Handler, '127.0.0.1', app.converter_path())
             with serve(server) as address, sync_playwright() as pw:
-                browser = pw.chromium.launch(channel='chrome')
+                chrome = os.environ.get('CHROME_PATH')
+                browser = pw.chromium.launch(executable_path=chrome, channel=None if chrome else 'chrome')
                 page = browser.new_page()
                 page.goto(address)
                 bad = page.request.post(address + '/api/convert?filename=bad.epub', data=b'not a zip')

@@ -1,6 +1,6 @@
 UV = uv run --locked --project kindle-brief --group checks
 
-.PHONY: check lint e2e pr
+.PHONY: check lint e2e
 check: lint e2e
 
 lint:
@@ -8,10 +8,6 @@ lint:
 	sh -n run
 	$(UV) ruff check app.py kindle-brief/brief tests scripts
 
-# Run the same browser, conversion and delivery path here and on GitHub.
 e2e:
-	./setup
+	@if [ -z "$$EBOOK_CONVERT" ]; then ./setup; fi
 	$(UV) python -m unittest discover -s tests -v
-
-pr:
-	python3 scripts/submit.py

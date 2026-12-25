@@ -20,10 +20,22 @@ def require_clean(head):
         raise SystemExit('Commit all changes before submission. The tested revision must stay clean.')
 
 
+def require_text(stats):
+    if any(row.startswith(b'-\t-\t') for row in stats.split(b'\0')):
+        raise SystemExit('Cannot review binary changes. Request manual review.')
+
+
+def review_diff(base, head):
+    args = ['git', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', base, head]
+    require_text(subprocess.check_output([*args, '--numstat', '-z']))
+    diff = output(*args, '--unified=12')
+    if not diff or len(diff.encode()) > 250000:
+        raise SystemExit('Empty or oversized change. Split it or request manual review.')
+    return diff
+
+
 def cold_review(base, head):
-    diff = output('git', 'diff', '--no-ext-diff', '--no-textconv', '--unified=12', base, head)
-    if not diff or len(diff.encode()) > 250000 or '\nBinary files ' in diff:
-        raise SystemExit('Cannot review an empty, binary or oversized change. Split it or request manual review.')
+    diff = review_diff(base, head)
     schema = {'type': 'object', 'additionalProperties': False, 'required': ['decision', 'reason'],
               'properties': {'decision': {'type': 'string', 'enum': ['APPROVE', 'REQUEST_CHANGES']},
                              'reason': {'type': 'string'}}}
@@ -46,6 +58,16 @@ def cold_review(base, head):
     return review
 
 
+def isolated_check(base, head):
+    # Only main controls the build recipe. No checkout mount, key, host environment or agent socket.
+    recipe = output('git', 'show', f'{base}:scripts/checks.Dockerfile')
+    image = output('docker', 'build', '-q', '-', input=recipe + '\n')
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(['git', 'archive', head], stdout=archive, check=True)
+        archive.seek(0)
+        run('docker', 'run', '--rm', '-i', image, stdin=archive, timeout=900)
+
+
 def main():
     branch = output('git', 'branch', '--show-current')
     if not branch or branch == 'main':
@@ -54,14 +76,13 @@ def main():
     key = Path(output('git', 'rev-parse', '--git-path', 'cold-review'))
     if not key.is_file():
         raise SystemExit('Missing local review key. See README.md.')
-    run('git', 'fetch', 'origin', 'main')
     base = output('git', 'rev-parse', 'origin/main')
     head = output('git', 'rev-parse', 'HEAD')
     if head == base:
         raise SystemExit('No changes since main.')
     run('git', 'merge-base', '--is-ancestor', base, head)
     require_clean(head)
-    run('make', 'check')
+    isolated_check(base, head)
     require_clean(head)
     run('git', 'push', 'origin', f'{head}:refs/heads/{branch}')
     prs = json.loads(output('gh', 'pr', 'list', '--head', branch, '--base', 'main', '--json', 'number'))

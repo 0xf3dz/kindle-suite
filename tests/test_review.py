@@ -1,13 +1,34 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from scripts.publish import validate, verify
+from scripts.submit import require_text
 
 
 class Review(unittest.TestCase):
+    def test_mixed_binary_diff(self):
+        with tempfile.TemporaryDirectory() as temp:
+            old, new = Path(temp) / 'old', Path(temp) / 'new'
+            old.mkdir()
+            new.mkdir()
+            (new / 'text').write_text('review me')
+            (new / 'binary').write_bytes(b'\0binary')
+            result = subprocess.run(['git', 'diff', '--no-index', '--numstat', '-z', old, new],
+                                    env={**os.environ, 'LANGUAGE': 'fr'}, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            with self.assertRaises(SystemExit):
+                require_text(result.stdout)
+
+    @unittest.skipUnless(os.environ.get('SUITE_ISOLATED'), 'container boundary only')
+    def test_no_signer_or_host_credentials(self):
+        self.assertFalse(Path('.git').exists())
+        self.assertFalse(Path('/var/run/docker.sock').exists())
+        self.assertFalse({'SSH_AUTH_SOCK', 'GH_TOKEN', 'GITHUB_TOKEN', 'SMTP_PASSWORD'} & os.environ.keys())
+
     def test_cannot_turn_rejection_into_approval(self):
         with tempfile.TemporaryDirectory() as temp:
             key = Path(temp) / 'key'
