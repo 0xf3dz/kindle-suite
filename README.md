@@ -40,7 +40,19 @@ The manual live-feed workflow remains separate.
 The reviewer receives the text diff in a fresh session without tools or author history. It cannot inspect binary patches.
 The publisher on `main` verifies the signed decision against the repository, pull request and both commits.
 Only one verdict applies per PR revision. A failed reviewer or missing receipt blocks the merge.
-Protect `main` with strict updates, both checks and one native approval. Dismiss stale approvals.
+In **Settings → Actions → General**, enable **Allow GitHub Actions to create and approve pull requests**.
+The organization policy must permit this setting. Use read-only default workflow permissions.
+Require pull requests and strict updates on `main`. Require both checks from GitHub Actions.
+Require one native approval and dismiss stale approvals. Check that the bot approval counts before the first protected merge.
+
+If the publisher fails after a review, retry the original dispatch instead of `git submit`.
+This preserves its signed verdict. The publisher can repair a missing status without a second review.
+
+```sh
+gh run list --workflow review.yml --status failure
+gh run rerun RUN_ID --failed
+gh run watch RUN_ID --exit-status
+```
 Changes to `.github/workflows/`, `scripts/checks.Dockerfile`, `kindle-brief/pyproject.toml` or `kindle-brief/uv.lock` require owner inspection before clearance.
 Only the owner may grant clearance with `git config --local suite.workflowClearance "$(git rev-parse HEAD)"`.
 The key protects the submission process from branch code in Docker. The owner of this Mac and repository remains trusted.
