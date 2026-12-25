@@ -1,15 +1,36 @@
 import json
 import os
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from scripts.publish import validate, verify
-from scripts.submit import require_text
+from scripts.publish import require_unreviewed, validate, verify
+from scripts.submit import require_text, snapshot
 
 
 class Review(unittest.TestCase):
+    def test_replay_after_rejection(self):
+        with self.assertRaises(SystemExit):
+            require_unreviewed([[{'context': 'other'}], [{'context': 'Cold review', 'state': 'failure'}]])
+
+    def test_snapshot_includes_export_ignored_files(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as archive:
+            def git(*args, data):
+                return subprocess.check_output(['git', '-C', tmp, *args], input=data, text=True).strip()
+
+            git('init', '-q', data='')
+            attrs = git('hash-object', '-w', '--stdin', data='test.py export-ignore\n')
+            test = git('hash-object', '-w', '--stdin', data='raise AssertionError\n')
+            tree = git('mktree', data=f'100644 blob {attrs}\t.gitattributes\n100644 blob {test}\ttest.py\n')
+            with patch.dict(os.environ, GIT_DIR=str(Path(tmp) / '.git')):
+                snapshot(tree, archive)
+            archive.seek(0)
+            with tarfile.open(fileobj=archive) as tar:
+                self.assertEqual(tar.extractfile('test.py').read(), b'raise AssertionError\n')
+
     def test_mixed_binary_diff(self):
         with tempfile.TemporaryDirectory() as temp:
             old, new = Path(temp) / 'old', Path(temp) / 'new'

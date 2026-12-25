@@ -24,4 +24,4 @@ jobs:
       - name: Test the merged tree without credentials or host mounts
         run: |
           image=$(docker build -q - < scripts/checks.Dockerfile)
-          git archive HEAD | docker run --rm -i "$image"
+          tar --exclude=.git -cf - . | docker run --rm -i "$image"
