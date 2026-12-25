@@ -22,7 +22,7 @@ def require_clean(head):
 
 def cold_review(base, head):
     diff = output('git', 'diff', '--no-ext-diff', '--no-textconv', '--unified=12', base, head)
-    if not diff or len(diff.encode()) > 250000 or 'Binary files ' in diff:
+    if not diff or len(diff.encode()) > 250000 or '\nBinary files ' in diff:
         raise SystemExit('Cannot review an empty, binary or oversized change. Split it or request manual review.')
     schema = {'type': 'object', 'additionalProperties': False, 'required': ['decision', 'reason'],
               'properties': {'decision': {'type': 'string', 'enum': ['APPROVE', 'REQUEST_CHANGES']},
