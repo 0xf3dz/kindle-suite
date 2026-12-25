@@ -8,13 +8,23 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.publish import require_unreviewed, validate, verify
-from scripts.submit import require_text, snapshot
+from scripts.submit import require_text, require_workflow_clearance, snapshot
 
 
 class Review(unittest.TestCase):
     def test_replay_after_rejection(self):
+        review = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'new', 'state': 'CHANGES_REQUESTED'}
         with self.assertRaises(SystemExit):
-            require_unreviewed([[{'context': 'other'}], [{'context': 'Cold review', 'state': 'failure'}]])
+            require_unreviewed([[], [review]], 'new')
+        require_unreviewed([[]], 'new')  # A separate PR has its own native review history.
+        require_unreviewed([[review]], 'fixed')
+
+    def test_workflow_push_needs_current_clearance(self):
+        paths = b'app.py\0.github/workflows/new.yml\0'
+        for previous in ('', 'old'):
+            with self.assertRaises(SystemExit):
+                require_workflow_clearance(paths, previous, 'new')
+        require_workflow_clearance(paths, 'new', 'new')
 
     def test_snapshot_includes_export_ignored_files(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as archive:

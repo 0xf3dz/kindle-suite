@@ -33,10 +33,12 @@ def validate(result, repo, pr):
         raise SystemExit('Invalid or stale review. Submit the current revision.')
 
 
-def require_unreviewed(pages):
+def require_unreviewed(pages, head):
     for page in pages:
-        if any(status['context'] == 'Cold review' for status in page):
-            raise SystemExit('This commit already has a verdict. Submit a new revision.')
+        for review in page:
+            if (review['user']['login'] == 'github-actions[bot]' and review['commit_id'] == head
+                    and review['state'] in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')):
+                raise SystemExit('This PR revision already has a verdict. Submit a new revision.')
 
 
 def main():
@@ -45,10 +47,10 @@ def main():
     pr = api(f'pulls/{number}')
     validate(result, os.environ['GITHUB_REPOSITORY'], pr)
     head = pr['head']['sha']
-    statuses = subprocess.check_output(
+    reviews = subprocess.check_output(
         ['gh', 'api', '--paginate', '--slurp',
-         f"repos/{result['repo']}/commits/{head}/statuses?per_page=100"], text=True)
-    require_unreviewed(json.loads(statuses))
+         f"repos/{result['repo']}/pulls/{number}/reviews?per_page=100"], text=True)
+    require_unreviewed(json.loads(reviews), head)
     approve = result['decision'] == 'APPROVE'
     review = api(f'pulls/{number}/reviews', event=result['decision'], commit_id=head,
                  body=f"Cold review of `{head}` after local end-to-end tests.\n\n{result['reason']}")

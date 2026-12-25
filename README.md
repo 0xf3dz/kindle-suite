@@ -38,7 +38,10 @@ The manual live-feed workflow remains separate.
 
 The reviewer receives the text diff in a fresh session without tools or author history. It cannot inspect binary patches.
 The publisher on `main` verifies the signed decision against the repository, pull request and both commits.
-Only one verdict applies per revision. A failed reviewer or missing receipt blocks the merge.
+Only one verdict applies per PR revision. A failed reviewer or missing receipt blocks the merge.
+Protect `main` with strict updates, both checks and one native approval. Dismiss stale approvals.
+For changes to `.github/workflows/`, the owner must review the workflow before the first push of each revision.
+Only the owner may grant clearance with `git config --local suite.workflowClearance "$(git rev-parse HEAD)"`.
 The key protects the submission process from branch code in Docker. The owner of this Mac and repository remains trusted.
 
 ## Kindle Brief
