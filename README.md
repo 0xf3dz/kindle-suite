@@ -29,8 +29,13 @@ gh variable set COLD_REVIEW_PUBLIC_KEY < .git/cold-review.pub
 2. Commit the change. Keep the working tree clean.
 3. Run `git submit`. Docker tests the committed files without the host checkout or credentials.
 4. Wait for `Suite E2E` and `Cold review` on the pull request.
-5. If the reviewer requests changes, correct the issue in a new commit. Run `git submit` again.
+5. If the reviewer requests changes, stop. Send the owner the pull request link and the reason in chat.
+   Wait for the owner's decision before you edit, resubmit or close the pull request.
 6. Merge only after both checks pass. GitHub deletes the temporary branch.
+
+On rejection, the GitHub review tags the repository owner. GitHub notification preferences control email delivery.
+If the owner requests a correction, commit the fix and run `git submit` again.
+The owner's decision does not replace the required cold approval.
 
 The first Docker build installs Chromium and calibre. The tests use local news and mail servers without external network access.
 The local build uses the Dockerfile and dependencies from `main` unless the owner clears the exact revision below.

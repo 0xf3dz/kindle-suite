@@ -176,7 +176,8 @@ def main():
         input=json.dumps({'receipt': receipt, 'signature': signature}))
     print(review['decision'], review['reason'])
     if review['decision'] != 'APPROVE':
-        raise SystemExit(1)
+        raise SystemExit(f"Stop and ask the owner for a decision: {pr['url']}. "
+                         "Do not revise or resubmit until the owner replies.")
 
 
 if __name__ == '__main__':
