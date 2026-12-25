@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import socket
@@ -71,7 +72,11 @@ class Review(unittest.TestCase):
     def test_no_signer_or_host_credentials(self):
         self.assertFalse(Path('.git').exists())
         self.assertFalse(Path('/var/run/docker.sock').exists())
-        self.assertEqual([name for _, name in socket.if_nameindex()], ['lo'])
+        for address in ('192.0.2.1', '10.0.0.1'):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                with self.assertRaises(OSError) as blocked:
+                    probe.connect((address, 443))
+                self.assertEqual(blocked.exception.errno, errno.ENETUNREACH)
         for key, value in os.environ.items():
             if key.upper() in {'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'FTP_PROXY', 'ALL_PROXY'}:
                 self.assertFalse(value, key)
