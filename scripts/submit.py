@@ -41,10 +41,10 @@ def require_workflow_clearance(paths, approved, head):
 def review_diff(base, head):
     args = ['git', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', base, head]
     require_text(subprocess.check_output([*args, '--numstat', '-z']))
-    diff = output(*args, '--unified=12')
-    if not diff or len(diff.encode()) > 250000:
-        raise SystemExit('Empty or oversized change. Split it or request manual review.')
-    return diff
+    diff = subprocess.check_output([*args, '--unified=12'])
+    if not diff or len(diff) > 250000 or b'\0' in diff:
+        raise SystemExit('Empty, binary or oversized change. Split it or request manual review.')
+    return diff.decode('utf-8')
 
 
 def cold_review(diff):

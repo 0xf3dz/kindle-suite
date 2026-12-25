@@ -42,12 +42,22 @@ class Review(unittest.TestCase):
                     require_workflow_clearance(paths, previous, 'new')
             require_workflow_clearance(paths, 'new', 'new')
 
-    def test_unreviewable_change_stays_local(self):
-        with patch('scripts.submit.require_clean'), patch('scripts.submit.run') as run, \
-                patch('scripts.submit.review_diff', side_effect=SystemExit('binary')):
-            with self.assertRaises(SystemExit):
-                tested_push('base', 'head', 'topic', False)
-            run.assert_not_called()
+    def test_forced_text_binary_stays_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            with patch.dict(os.environ, GIT_DIR=str(Path(tmp) / '.git'), GIT_WORK_TREE=tmp):
+                def git(*args, data=''):
+                    return subprocess.check_output(['git', *args], input=data, text=True).strip()
+
+                Path(tmp, '.git', 'info', 'attributes').write_text('payload.bin diff\n')
+                base = git('mktree')
+                oid = git('hash-object', '-w', '--stdin', data='text\0binary')
+                head = git('mktree', data=f'100644 blob {oid}\tpayload.bin\n')
+                self.assertTrue(git('diff', '--numstat', base, head).startswith('1\t0\t'))
+                with patch('scripts.submit.require_clean'), patch('scripts.submit.run') as run:
+                    with self.assertRaisesRegex(SystemExit, 'binary'):
+                        tested_push(base, head, 'topic', False)
+                    run.assert_not_called()
 
     def test_snapshot_includes_export_ignored_files(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as archive:
