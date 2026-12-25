@@ -41,7 +41,7 @@ The reviewer receives the text diff in a fresh session without tools or author h
 The publisher on `main` verifies the signed decision against the repository, pull request and both commits.
 Only one verdict applies per PR revision. A failed reviewer or missing receipt blocks the merge.
 Protect `main` with strict updates, both checks and one native approval. Dismiss stale approvals.
-For changes to `.github/workflows/` or new build dependencies, the owner must inspect the workflows, Dockerfile and package files before clearance.
+Changes to `.github/workflows/`, `scripts/checks.Dockerfile`, `kindle-brief/pyproject.toml` or `kindle-brief/uv.lock` require owner inspection before clearance.
 Only the owner may grant clearance with `git config --local suite.workflowClearance "$(git rev-parse HEAD)"`.
 The key protects the submission process from branch code in Docker. The owner of this Mac and repository remains trusted.
 

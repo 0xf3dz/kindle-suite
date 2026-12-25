@@ -28,9 +28,14 @@ def require_text(stats):
         raise SystemExit('Cannot review binary changes. Request manual review.')
 
 
+RECIPE = 'scripts/checks.Dockerfile'
+BUILD_INPUTS = (RECIPE, 'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock')
+
+
 def require_workflow_clearance(paths, approved, head):
-    if any(p.startswith(b'.github/workflows/') for p in paths.split(b'\0')) and approved != head:
-        raise SystemExit('Workflow change: the owner must inspect and clear this exact revision before push.')
+    for path in paths.decode().split('\0'):
+        if (path.startswith('.github/workflows/') or path in BUILD_INPUTS) and approved != head:
+            raise SystemExit(f'Owner clearance required before push: {path}')
 
 
 def review_diff(base, head):
@@ -42,8 +47,7 @@ def review_diff(base, head):
     return diff
 
 
-def cold_review(base, head):
-    diff = review_diff(base, head)
+def cold_review(diff):
     schema = {'type': 'object', 'additionalProperties': False, 'required': ['decision', 'reason'],
               'properties': {'decision': {'type': 'string', 'enum': ['APPROVE', 'REQUEST_CHANGES']},
                              'reason': {'type': 'string'}}}
@@ -104,15 +108,23 @@ def offline_test(image, archive, timeout=900):
 
 def isolated_check(base, head, cleared=False):
     # Only the main recipe and trusted manifests have network access.
-    recipe = 'scripts/checks.Dockerfile'
     with tempfile.TemporaryFile() as context:
-        snapshot(head if cleared else base, context, recipe, 'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock')
+        snapshot(head if cleared else base, context, *BUILD_INPUTS)
         context.seek(0)
-        image = output('docker', 'build', '-q', '-f', recipe, '-', stdin=context)
+        image = output('docker', 'build', '-q', '-f', RECIPE, '-', stdin=context)
     with tempfile.TemporaryFile() as archive:
         snapshot(head, archive)
         archive.seek(0)
         offline_test(image, archive)
+
+
+def tested_push(base, head, branch, cleared):
+    require_clean(head)
+    diff = review_diff(base, head)
+    isolated_check(base, head, cleared)
+    require_clean(head)
+    run('git', 'push', 'origin', f'{head}:refs/heads/{branch}')
+    return diff
 
 
 def main():
@@ -134,10 +146,7 @@ def main():
     clearance = subprocess.run(['git', 'config', '--local', '--get', 'suite.workflowClearance'],
                                text=True, capture_output=True)
     require_workflow_clearance(paths, clearance.stdout.strip(), head)
-    require_clean(head)
-    isolated_check(base, head, clearance.stdout.strip() == head)
-    require_clean(head)
-    run('git', 'push', 'origin', f'{head}:refs/heads/{branch}')
+    diff = tested_push(base, head, branch, clearance.stdout.strip() == head)
     prs = json.loads(output('gh', 'pr', 'list', '--head', branch, '--base', 'main', '--json', 'number'))
     if not prs:
         run('gh', 'pr', 'create', '--base', 'main', '--head', branch, '--fill')
@@ -145,7 +154,7 @@ def main():
     if (pr['baseRefOid'], pr['headRefOid']) != (base, head):
         raise SystemExit('PR changed. Update the branch and submit again.')
     print(pr['url'], flush=True)
-    review = cold_review(base, head)
+    review = cold_review(diff)
     receipt = json.dumps(dict(repo=repo, pr=pr['number'], base=base, head=head, **review))
     signature = output('ssh-keygen', '-Y', 'sign', '-f', str(key), '-n', 'kindle-suite-review', input=receipt)
     run('gh', 'workflow', 'run', 'review.yml', '--ref', 'main', '--json',

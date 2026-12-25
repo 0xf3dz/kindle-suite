@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.publish import publish, validate, verify
-from scripts.submit import require_text, require_workflow_clearance, snapshot
+from scripts.submit import require_text, require_workflow_clearance, snapshot, tested_push
 
 
 class Review(unittest.TestCase):
@@ -34,11 +34,20 @@ class Review(unittest.TestCase):
             self.assertEqual(api.call_args.kwargs['state'], 'success')
 
     def test_workflow_push_needs_current_clearance(self):
-        paths = b'app.py\0.github/workflows/new.yml\0'
-        for previous in ('', 'old'):
+        for name in ('.github/workflows/new.yml', 'scripts/checks.Dockerfile',
+                     'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock'):
+            paths = f'app.py\0{name}\0'.encode()
+            for previous in ('', 'old'):
+                with self.assertRaises(SystemExit):
+                    require_workflow_clearance(paths, previous, 'new')
+            require_workflow_clearance(paths, 'new', 'new')
+
+    def test_unreviewable_change_stays_local(self):
+        with patch('scripts.submit.require_clean'), patch('scripts.submit.run') as run, \
+                patch('scripts.submit.review_diff', side_effect=SystemExit('binary')):
             with self.assertRaises(SystemExit):
-                require_workflow_clearance(paths, previous, 'new')
-        require_workflow_clearance(paths, 'new', 'new')
+                tested_push('base', 'head', 'topic', False)
+            run.assert_not_called()
 
     def test_snapshot_includes_export_ignored_files(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as archive:
