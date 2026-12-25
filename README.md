@@ -5,6 +5,63 @@
 | [Kindle Brief](#kindle-brief) | `kindle-brief/` | Build a newspaper-style EPUB from news feeds and forecasts. |
 | [EPUB to AZW3](#epub-to-azw3) | Repository root | Convert a book on your Mac and transfer it over Wi-Fi. |
 
+## Submit a change
+
+Keep `main` as the only permanent branch. Use a temporary branch for each pull request.
+The local submission command requires GitHub CLI, Docker and an authenticated `omp` installation on the maintainer's Mac.
+
+Install this alias once per clone. It runs the submitter from `origin/main` with isolated Python imports.
+Do not run the proposed branch's copy of the submitter.
+
+```sh
+git config --local alias.submit '!git fetch origin main && git show origin/main:scripts/submit.py | python3 -I -'
+```
+
+The maintainer keeps a dedicated SSH signing key in `.git/cold-review`. GitHub stores only the public key.
+For a new installation or key rotation, run the next commands once. Rotation invalidates receipts from the previous key.
+
+```sh
+ssh-keygen -t ed25519 -f .git/cold-review -N '' -C kindle-suite-cold-review
+gh variable set COLD_REVIEW_PUBLIC_KEY < .git/cold-review.pub
+```
+
+1. Start a branch with `git fetch origin && git switch -c change/topic origin/main`.
+2. Commit the change. Keep the working tree clean.
+3. Run `git submit`. Docker tests the committed files without the host checkout or credentials.
+4. Wait for `Suite E2E` and `Cold review` on the pull request.
+5. If the reviewer requests changes, correct the issue in a new commit. Run `git submit` again.
+6. Merge only after both checks pass. GitHub deletes the temporary branch.
+
+The first Docker build installs Chromium and calibre. The tests use local news and mail servers without external network access.
+The local build uses the Dockerfile and dependencies from `main` unless the owner clears the exact revision below.
+For trusted work on macOS, `make check` also tests the installed Chrome browser and pinned calibre version.
+The manual live-feed workflow remains separate.
+
+The reviewer receives the text diff in a fresh session without tools or author history. It cannot inspect binary patches.
+The publisher on `main` verifies the signed decision against the repository, pull request and both commits.
+Only one verdict applies per PR revision. A failed reviewer or missing receipt blocks the merge.
+In **Settings → Actions → General**, enable **Allow GitHub Actions to create and approve pull requests**.
+The organization policy must permit this setting. Use read-only default workflow permissions.
+Require pull requests and strict updates on `main`. Require both checks from GitHub Actions.
+Require one native approval and dismiss stale approvals. Check that the bot approval counts before the first protected merge.
+
+If the publisher fails after a review, retry the original dispatch instead of `git submit`.
+This preserves its signed verdict. The publisher can repair a missing status without a second review.
+
+```sh
+gh run list --workflow review.yml --status failure
+gh run rerun RUN_ID --failed
+gh run watch RUN_ID --exit-status
+```
+
+The owner must inspect changes to these files before clearance:
+- `.github/workflows/`
+- `scripts/submit.py` and `scripts/publish.py`
+- `scripts/checks.Dockerfile`
+- `kindle-brief/pyproject.toml` and `kindle-brief/uv.lock`
+Only the owner may grant clearance with `git config --local suite.workflowClearance "$(git rev-parse HEAD)"`.
+The key protects the submission process from branch code in Docker. The owner of this Mac and repository remains trusted.
+
 ## Kindle Brief
 
 Install [uv](https://docs.astral.sh/uv/) and use Python 3.11 or later. Start in the repository root.

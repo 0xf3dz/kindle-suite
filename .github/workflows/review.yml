@@ -1,0 +1,38 @@
+name: Publish cold review
+on:
+  workflow_dispatch:
+    inputs:
+      receipt:
+        required: true
+        type: string
+      signature:
+        required: true
+        type: string
+
+# Serialize decisions. Each revision can receive only one signed verdict.
+concurrency:
+  group: publish-cold-review-${{ fromJSON(inputs.receipt).pr }}-${{ fromJSON(inputs.receipt).head }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Verify signed receipt and review the exact PR revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_KEY: ${{ vars.COLD_REVIEW_PUBLIC_KEY }}
+          RECEIPT: ${{ inputs.receipt }}
+          SIGNATURE: ${{ inputs.signature }}
+        run: python3 -I scripts/publish.py
