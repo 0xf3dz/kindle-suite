@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -70,9 +71,9 @@ def cold_review(base, head):
     return review
 
 
-def snapshot(head, archive):
+def snapshot(head, archive, *paths):
     # git archive honours export-ignore and export-subst. Test the actual Git blobs.
-    entries = subprocess.check_output(['git', 'ls-tree', '-rz', head])
+    entries = subprocess.check_output(['git', 'ls-tree', '-rz', head, '--', *paths])
     with tarfile.open(fileobj=archive, mode='w') as tar:
         for entry in entries.split(b'\0'):
             if not entry:
@@ -90,16 +91,28 @@ def snapshot(head, archive):
                 tar.addfile(info, blob)
 
 
-def isolated_check(base, head):
-    # Only main controls the build recipe. No checkout mount, key, host environment or agent socket.
-    recipe = output('git', 'show', f'{base}:scripts/checks.Dockerfile')
-    image = output('docker', 'build', '-q', '-', input=recipe + '\n')
+def offline_test(image, archive, timeout=900):
+    name = 'kindle-test-' + uuid.uuid4().hex
+    proxies = ('HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'FTP_PROXY', 'ALL_PROXY')
+    clear = [f'--env={name}=' for proxy in proxies for name in (proxy, proxy.lower())]
+    try:
+        run('docker', 'run', '--name', name, '--network=none', '-i', *clear, image,
+            stdin=archive, timeout=timeout)
+    finally:
+        subprocess.run(['docker', 'rm', '-f', name], check=True, stdout=subprocess.DEVNULL)
+
+
+def isolated_check(base, head, cleared=False):
+    # Only the main recipe and trusted manifests have network access.
+    recipe = 'scripts/checks.Dockerfile'
+    with tempfile.TemporaryFile() as context:
+        snapshot(head if cleared else base, context, recipe, 'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock')
+        context.seek(0)
+        image = output('docker', 'build', '-q', '-f', recipe, '-', stdin=context)
     with tempfile.TemporaryFile() as archive:
         snapshot(head, archive)
         archive.seek(0)
-        proxies = ('HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'FTP_PROXY', 'ALL_PROXY')
-        clear = [f'--env={name}=' for proxy in proxies for name in (proxy, proxy.lower())]
-        run('docker', 'run', '--rm', '-i', *clear, image, stdin=archive, timeout=900)
+        offline_test(image, archive)
 
 
 def main():
@@ -122,7 +135,7 @@ def main():
                                text=True, capture_output=True)
     require_workflow_clearance(paths, clearance.stdout.strip(), head)
     require_clean(head)
-    isolated_check(base, head)
+    isolated_check(base, head, clearance.stdout.strip() == head)
     require_clean(head)
     run('git', 'push', 'origin', f'{head}:refs/heads/{branch}')
     prs = json.loads(output('gh', 'pr', 'list', '--head', branch, '--base', 'main', '--json', 'number'))

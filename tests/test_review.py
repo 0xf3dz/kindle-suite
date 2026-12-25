@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -70,6 +71,7 @@ class Review(unittest.TestCase):
     def test_no_signer_or_host_credentials(self):
         self.assertFalse(Path('.git').exists())
         self.assertFalse(Path('/var/run/docker.sock').exists())
+        self.assertEqual([name for _, name in socket.if_nameindex()], ['lo'])
         for key, value in os.environ.items():
             if key.upper() in {'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'FTP_PROXY', 'ALL_PROXY'}:
                 self.assertFalse(value, key)

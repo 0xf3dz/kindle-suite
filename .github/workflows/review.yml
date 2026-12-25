@@ -11,7 +11,7 @@ on:
 
 # Serialize decisions. Each revision can receive only one signed verdict.
 concurrency:
-  group: publish-cold-review
+  group: publish-cold-review-${{ fromJSON(inputs.receipt).pr }}-${{ fromJSON(inputs.receipt).head }}
   cancel-in-progress: false
 
 permissions:

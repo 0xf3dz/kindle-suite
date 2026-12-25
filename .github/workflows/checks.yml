@@ -23,5 +23,6 @@ jobs:
           persist-credentials: false
       - name: Test the merged tree without credentials or host mounts
         run: |
-          image=$(docker build -q - < scripts/checks.Dockerfile)
-          tar --exclude=.git -cf - . | docker run --rm -i "$image"
+          image=$(tar -cf - scripts/checks.Dockerfile kindle-brief/{pyproject.toml,uv.lock} |
+            docker build -q -f scripts/checks.Dockerfile -)
+          tar --exclude=.git -cf - . | docker run --rm --network=none -i "$image"

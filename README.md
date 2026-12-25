@@ -32,7 +32,8 @@ gh variable set COLD_REVIEW_PUBLIC_KEY < .git/cold-review.pub
 5. If the reviewer requests changes, correct the issue in a new commit. Run `git submit` again.
 6. Merge only after both checks pass. GitHub deletes the temporary branch.
 
-The first Docker build installs Chromium and calibre. The tests use local news and mail servers.
+The first Docker build installs Chromium and calibre. The tests use local news and mail servers without external network access.
+The local build uses the Dockerfile and dependencies from `main` unless the owner clears the exact revision below.
 For trusted work on macOS, `make check` also tests the installed Chrome browser and pinned calibre version.
 The manual live-feed workflow remains separate.
 
@@ -40,7 +41,7 @@ The reviewer receives the text diff in a fresh session without tools or author h
 The publisher on `main` verifies the signed decision against the repository, pull request and both commits.
 Only one verdict applies per PR revision. A failed reviewer or missing receipt blocks the merge.
 Protect `main` with strict updates, both checks and one native approval. Dismiss stale approvals.
-For changes to `.github/workflows/`, the owner must review the workflow before the first push of each revision.
+For changes to `.github/workflows/` or new build dependencies, the owner must inspect the workflows, Dockerfile and package files before clearance.
 Only the owner may grant clearance with `git config --local suite.workflowClearance "$(git rev-parse HEAD)"`.
 The key protects the submission process from branch code in Docker. The owner of this Mac and repository remains trusted.
 
