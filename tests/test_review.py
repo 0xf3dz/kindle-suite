@@ -59,6 +59,27 @@ class Review(unittest.TestCase):
                         tested_push(base, head, 'topic', False)
                     run.assert_not_called()
 
+    def test_deleted_binary_stays_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            with patch.dict(os.environ, GIT_DIR=str(Path(tmp) / '.git'), GIT_WORK_TREE=tmp):
+                def git(*args, data=''):
+                    return subprocess.check_output(['git', *args], input=data, text=True).strip()
+
+                def commit(tree, *args):
+                    return git('-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                               'commit-tree', tree, '-m', 'fixture', *args)
+
+                base = commit(git('mktree'))
+                binary = git('hash-object', '-w', '--stdin', data='\0binary')
+                middle = commit(git('mktree', data=f'100644 blob {binary}\told.bin\n'), '-p', base)
+                text = git('hash-object', '-w', '--stdin', data='visible')
+                head = commit(git('mktree', data=f'100644 blob {text}\ttext\n'), '-p', middle)
+                with patch('scripts.submit.require_clean'), patch('scripts.submit.run') as run:
+                    with self.assertRaisesRegex(SystemExit, '[Bb]inary'):
+                        tested_push(base, head, 'topic', False)
+                    run.assert_not_called()
+
     def test_snapshot_includes_export_ignored_files(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as archive:
             def git(*args, data):

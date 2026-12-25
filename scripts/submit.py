@@ -38,13 +38,27 @@ def require_workflow_clearance(paths, approved, head):
             raise SystemExit(f'Owner clearance required before push: {path}')
 
 
-def review_diff(base, head):
+def text_diff(base, head):
     args = ['git', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', base, head]
     require_text(subprocess.check_output([*args, '--numstat', '-z']))
     diff = subprocess.check_output([*args, '--unified=12'])
-    if not diff or len(diff) > 250000 or b'\0' in diff:
-        raise SystemExit('Empty, binary or oversized change. Split it or request manual review.')
+    if len(diff) > 250000 or b'\0' in diff:
+        raise SystemExit('Binary or oversized change. Split it or request manual review.')
     return diff.decode('utf-8')
+
+
+def review_diff(base, head):
+    diff = text_diff(base, head)
+    if not diff:
+        raise SystemExit('No changes to review.')
+    # A push includes intermediate objects, even if later commits reverted them.
+    for line in output('git', 'rev-list', '--parents', f'{base}..{head}').splitlines():
+        commit, *parents = line.split()
+        if not parents:
+            raise SystemExit('Do not submit unrelated histories.')
+        if (parents[0], commit) != (base, head):
+            text_diff(parents[0], commit)
+    return diff
 
 
 def cold_review(diff):
