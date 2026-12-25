@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Use `git submit` to test a change locally and open or update a pull request.
+- Require a fresh agent review and the GitHub end-to-end tests before merge to `main`.
+- Test the brief and book conversion without delivery to a real Kindle.
+
 - Renamed the repository to Kindle Suite. The converter still uses `./setup` and `./run` at the repository root.
 - Added Kindle Brief for EPUB news editions with local forecasts, article history and optional email delivery.
 
