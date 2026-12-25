@@ -55,7 +55,7 @@ class Review(unittest.TestCase):
                 head = git('mktree', data=f'100644 blob {oid}\tpayload.bin\n')
                 self.assertTrue(git('diff', '--numstat', base, head).startswith('1\t0\t'))
                 with patch('scripts.submit.require_clean'), patch('scripts.submit.run') as run:
-                    with self.assertRaisesRegex(SystemExit, 'binary'):
+                    with self.assertRaisesRegex(SystemExit, '[Bb]inary'):
                         tested_push(base, head, 'topic', False)
                     run.assert_not_called()
 
