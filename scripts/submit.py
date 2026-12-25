@@ -97,7 +97,9 @@ def isolated_check(base, head):
     with tempfile.TemporaryFile() as archive:
         snapshot(head, archive)
         archive.seek(0)
-        run('docker', 'run', '--rm', '-i', image, stdin=archive, timeout=900)
+        proxies = ('HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'FTP_PROXY', 'ALL_PROXY')
+        clear = [f'--env={name}=' for proxy in proxies for name in (proxy, proxy.lower())]
+        run('docker', 'run', '--rm', '-i', *clear, image, stdin=archive, timeout=900)
 
 
 def main():

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.publish import require_unreviewed, validate, verify
+from scripts.publish import publish, validate, verify
 from scripts.submit import require_text, require_workflow_clearance, snapshot
 
 
@@ -15,9 +15,21 @@ class Review(unittest.TestCase):
     def test_replay_after_rejection(self):
         review = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'new', 'state': 'CHANGES_REQUESTED'}
         with self.assertRaises(SystemExit):
-            require_unreviewed([[], [review]], 'new')
-        require_unreviewed([[]], 'new')  # A separate PR has its own native review history.
-        require_unreviewed([[review]], 'fixed')
+            publish(3, {'decision': 'APPROVE', 'head': 'new'}, [[], [review]])
+
+    def test_repair_missing_status(self):
+        result = {'decision': 'APPROVE', 'reason': 'ok', 'head': 'new'}
+        saved = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'new',
+                 'state': 'APPROVED', 'html_url': 'https://example.org/review'}
+        with patch('scripts.publish.api', side_effect=[saved, TimeoutError(), {}]) as api:
+            with self.assertRaises(TimeoutError):
+                publish(3, result, [[]])
+            saved['body'] = api.call_args_list[0].kwargs['body']
+            publish(3, result, [[saved]])
+            self.assertEqual([c.args[0] for c in api.call_args_list],
+                             ['pulls/3/reviews', 'statuses/new', 'statuses/new'])
+            self.assertEqual(api.call_args.kwargs['target_url'], saved['html_url'])
+            self.assertEqual(api.call_args.kwargs['state'], 'success')
 
     def test_workflow_push_needs_current_clearance(self):
         paths = b'app.py\0.github/workflows/new.yml\0'
@@ -58,6 +70,9 @@ class Review(unittest.TestCase):
     def test_no_signer_or_host_credentials(self):
         self.assertFalse(Path('.git').exists())
         self.assertFalse(Path('/var/run/docker.sock').exists())
+        for key, value in os.environ.items():
+            if key.upper() in {'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'FTP_PROXY', 'ALL_PROXY'}:
+                self.assertFalse(value, key)
         self.assertFalse({'SSH_AUTH_SOCK', 'GH_TOKEN', 'GITHUB_TOKEN', 'SMTP_PASSWORD'} & os.environ.keys())
 
     def test_cannot_turn_rejection_into_approval(self):

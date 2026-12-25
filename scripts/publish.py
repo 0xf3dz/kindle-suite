@@ -1,5 +1,6 @@
 """Run only from main. Never fetch or execute pull request code here."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -33,12 +34,25 @@ def validate(result, repo, pr):
         raise SystemExit('Invalid or stale review. Submit the current revision.')
 
 
-def require_unreviewed(pages, head):
+def publish(number, result, pages):
+    head = result['head']
+    marker = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
+    approve = result['decision'] == 'APPROVE'
+    expected = 'APPROVED' if approve else 'CHANGES_REQUESTED'
+    review = None
     for page in pages:
-        for review in page:
-            if (review['user']['login'] == 'github-actions[bot]' and review['commit_id'] == head
-                    and review['state'] in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')):
-                raise SystemExit('This PR revision already has a verdict. Submit a new revision.')
+        for previous in page:
+            if (previous['user']['login'] != 'github-actions[bot]' or previous['commit_id'] != head
+                    or previous['state'] not in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED')):
+                continue
+            if previous['state'] != expected or not previous['body'].startswith(f'<!-- {marker} -->'):
+                raise SystemExit('Conflicting or dismissed verdict. Submit a new revision.')
+            review = previous
+    if review is None:
+        review = api(f'pulls/{number}/reviews', event=result['decision'], commit_id=head,
+                     body=f"<!-- {marker} -->\nCold review of `{head}` after local end-to-end tests.\n\n{result['reason']}")
+    api(f'statuses/{head}', state='success' if approve else 'failure', context='Cold review',
+        description='Approved' if approve else 'Changes requested', target_url=review['html_url'])
 
 
 def main():
@@ -46,16 +60,10 @@ def main():
     number = int(result['pr'])
     pr = api(f'pulls/{number}')
     validate(result, os.environ['GITHUB_REPOSITORY'], pr)
-    head = pr['head']['sha']
     reviews = subprocess.check_output(
         ['gh', 'api', '--paginate', '--slurp',
          f"repos/{result['repo']}/pulls/{number}/reviews?per_page=100"], text=True)
-    require_unreviewed(json.loads(reviews), head)
-    approve = result['decision'] == 'APPROVE'
-    review = api(f'pulls/{number}/reviews', event=result['decision'], commit_id=head,
-                 body=f"Cold review of `{head}` after local end-to-end tests.\n\n{result['reason']}")
-    api(f'statuses/{head}', state='success' if approve else 'failure', context='Cold review',
-        description='Approved' if approve else 'Changes requested', target_url=review['html_url'])
+    publish(number, result, json.loads(reviews))
 
 
 if __name__ == '__main__':
