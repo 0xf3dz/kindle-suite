@@ -67,7 +67,14 @@ def _ensure_distinct_health_path(
         if resolved_health == out_dir or out_dir in resolved_health.parents:
             raise ValueError(f"--health-out must not write inside default output directory: {health_out}")
     for other in protected_paths:
-        if other is not None and resolved_health == other.resolve():
+        if other is None:
+            continue
+        resolved_other = other.resolve()
+        if (
+            resolved_health == resolved_other
+            or resolved_other in resolved_health.parents
+            or resolved_health in resolved_other.parents
+        ):
             raise ValueError(f"--health-out conflicts with existing target path: {other}")
 
 
