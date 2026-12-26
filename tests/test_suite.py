@@ -193,13 +193,28 @@ class Suite(unittest.TestCase):
             out_dir.mkdir()
             existing_epub = out_dir / 'Daily-Brief-2026-12-26.epub'
             existing_epub.write_bytes(b'PK\x03\x04EXISTING_EPUB_BYTES')
+            backing_book = folder / 'book.data'
+            backing_book.write_bytes(b'PK\x03\x04BACKING_BOOK_BYTES')
+            linked_epub = out_dir / 'Daily-Brief-2026-12-27.epub'
+            linked_epub.symlink_to(backing_book)
             (folder / 'sources.yaml').write_text('sections: [invalid: yaml: :\n')
-            bad_epub_run = subprocess.run(
-                ['kindle-brief', 'build', '--dry-run', '--health-out', str(existing_epub)],
-                cwd=folder, env=env, capture_output=True, text=True, timeout=30,
-            )
-            self.assertNotEqual(bad_epub_run.returncode, 0)
+            for target in (existing_epub, linked_epub, backing_book):
+                bad_epub_run = subprocess.run(
+                    ['kindle-brief', 'build', '--dry-run', '--health-out', str(target)],
+                    cwd=folder, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(bad_epub_run.returncode, 0)
             self.assertEqual(existing_epub.read_bytes(), b'PK\x03\x04EXISTING_EPUB_BYTES')
+            self.assertEqual(backing_book.read_bytes(), b'PK\x03\x04BACKING_BOOK_BYTES')
+            # Leaf symlink created between validation and _write_health_report must not overwrite state.json.
+            from brief.cli import _ensure_distinct_health_path, _write_health_report
+            mid_health = folder / 'late-health.json'
+            validated = _ensure_distinct_health_path(mid_health, [state_file], reserve_default_out=False)
+            mid_health.symlink_to(state_file)
+            _write_health_report(validated, {'ok': True})
+            self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
+            self.assertFalse(mid_health.is_symlink())
+            self.assertEqual(json.loads(mid_health.read_text()), {'ok': True})
 
     def test_brief_to_mail_and_kindle(self):
         asyncio.run(self.with_inbox())

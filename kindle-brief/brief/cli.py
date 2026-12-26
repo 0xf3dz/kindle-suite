@@ -30,15 +30,16 @@ def _default_output_path(tz_name: str, out_dir: Path, now_utc: datetime) -> Path
 def _write_health_report(health_out: Path | None, report: dict) -> None:
     if health_out is None:
         return
-    resolved = health_out.resolve()
-    resolved.parent.mkdir(parents=True, exist_ok=True)
+    # Use the already-validated destination directly; os.replace atomically replaces a leaf symlink
+    # without following it or modifying its target.
+    health_out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
-        "w", dir=resolved.parent, delete=False, encoding="utf-8"
+        "w", dir=health_out.parent, delete=False, encoding="utf-8"
     ) as handle:
         json.dump(report, handle, indent=2, sort_keys=True)
         handle.write("\n")
         temp_name = handle.name
-    os.replace(temp_name, resolved)
+    os.replace(temp_name, health_out)
 
 
 def _dedupe_failures(diagnostics: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -62,23 +63,29 @@ def _ensure_distinct_health_path(
         return None
     if ".." in health_out.parts:
         raise ValueError(f"--health-out must not contain '..' components: {health_out}")
+    if health_out.is_symlink():
+        raise ValueError(f"--health-out must not be a symlink: {health_out}")
+    abs_health = Path(os.path.abspath(health_out))
     resolved_health = health_out.resolve()
-    if resolved_health.suffix.lower() == ".epub":
+    health_variants = (abs_health, resolved_health)
+    if any(p.suffix.lower() == ".epub" for p in health_variants):
         raise ValueError(f"--health-out must not target an EPUB file: {health_out}")
+    extra_protected: list[Path] = []
     if reserve_default_out:
-        out_dir = Path("out").resolve()
-        if resolved_health == out_dir or out_dir in resolved_health.parents:
-            raise ValueError(f"--health-out must not write inside default output directory: {health_out}")
-    for other in protected_paths:
-        if other is None:
-            continue
-        resolved_other = other.resolve()
-        if (
-            resolved_health == resolved_other
-            or resolved_other in resolved_health.parents
-            or resolved_health in resolved_other.parents
-        ):
-            raise ValueError(f"--health-out conflicts with existing target path: {other}")
+        out_abs = Path(os.path.abspath("out"))
+        out_res = Path("out").resolve()
+        for out_dir in (out_abs, out_res):
+            if any(h == out_dir or out_dir in h.parents for h in health_variants):
+                raise ValueError(f"--health-out must not write inside default output directory: {health_out}")
+        if out_res.is_dir():
+            for existing_epub in out_res.glob("*.epub"):
+                extra_protected.append(existing_epub)
+    all_protected = [p for p in protected_paths if p is not None] + extra_protected
+    for other in all_protected:
+        for other_var in (Path(os.path.abspath(other)), other.resolve()):
+            for h_var in health_variants:
+                if h_var == other_var or other_var in h_var.parents or h_var in other_var.parents:
+                    raise ValueError(f"--health-out conflicts with existing target path: {other}")
     return resolved_health
 
 
