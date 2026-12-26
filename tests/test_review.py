@@ -278,8 +278,10 @@ class Review(unittest.TestCase):
                 self.assertIn('print("hello")', payload)
 
     def test_cold_review_falls_back_to_secondary_model(self):
-        good = json.dumps({'status': 'SUCCESS',
-                           'structured_output': {'decision': 'APPROVE', 'reason': 'Checked diff and tests.'}})
+        good = json.dumps({'event': 'result', 'result': {
+            'status': 'SUCCESS',
+            'structured_output': {'decision': 'APPROVE', 'reason': 'Checked diff and tests.'},
+        }}) + '\n'
         with patch('scripts.review_worker.output',
                    side_effect=[subprocess.CalledProcessError(1, 'omp'), good]) as mock_out:
             result = cold_review('DIFF_BODY', models='primary/model,agy')
@@ -287,7 +289,7 @@ class Review(unittest.TestCase):
             self.assertEqual(mock_out.call_count, 2)
             self.assertIn('--model=primary/model', mock_out.call_args_list[0].args)
             self.assertEqual(mock_out.call_args_list[1].args[0], 'agy')
-            self.assertIn('DIFF_BODY', mock_out.call_args_list[1].args[2])
+            self.assertIn('DIFF_BODY', mock_out.call_args_list[1].kwargs['input'])
             self.assertIn('--settings', mock_out.call_args_list[1].args)
             self.assertIn(AGY_DENY_SETTINGS, mock_out.call_args_list[1].args)
 
@@ -552,20 +554,32 @@ class Review(unittest.TestCase):
         self.assertLessEqual(len(bounded.encode('utf-8')), MAX_PAYLOAD_BYTES)
         self.assertIn(near_cap_diff, bounded)
         self.assertNotIn('PRIOR COLD REVIEWS', bounded)
-        big_diff = 'x' * 107000
+        big_diff = 'x' * 210000
         payload = (
             '=== UNIFIED DIFF ===\n' + big_diff
             + '\n=== PRIOR COLD REVIEWS ON THIS PR ===\n' + ('y' * 3600)
             + '\n=== PROPOSED FILE: a.py ===\n' + ('z' * 5000) + '\n'
         )
-        ok_out = json.dumps({'structured_output': {'decision': 'APPROVE', 'reason': 'Looks good'}})
+        ok_out = (
+            '{"event":"init","init":{}}\n'
+            + json.dumps({'event': 'result', 'result': {
+                'status': 'SUCCESS',
+                'structured_output': {'decision': 'APPROVE', 'reason': 'Looks good'},
+            }}) + '\n'
+        )
         with patch('scripts.review_worker.output', return_value=ok_out) as mock_agy:
             verdict = run_agy_review('Prompt', payload, {}, {}, 'agy')
             self.assertEqual(verdict['decision'], 'APPROVE')
-            sent_text = mock_agy.call_args.args[2]
-            self.assertLessEqual(len(sent_text.encode('utf-8')), 110000)
-            self.assertIn(big_diff, sent_text)
-            self.assertNotIn('PRIOR COLD REVIEWS', sent_text)
+            self.assertIn('--input-format', mock_agy.call_args.args)
+            self.assertNotIn(big_diff, ' '.join(mock_agy.call_args.args))
+            sent_obj = json.loads(mock_agy.call_args.kwargs['input'])
+            self.assertEqual(sent_obj['event'], 'user')
+            self.assertIn(big_diff, sent_obj['message']['content'])
+            self.assertIn('PRIOR COLD REVIEWS', sent_obj['message']['content'])
+        err_out = json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': 'auth'}}) + '\n'
+        with patch('scripts.review_worker.output', return_value=err_out):
+            with self.assertRaises(RuntimeError):
+                run_agy_review('Prompt', payload, {}, {}, 'agy')
         # Failure paths in cold_review never leak agy -p command arguments (e.g. prior review text) into errors.
         sentinel = 'SENTINEL_PRIOR_REVIEW_TEXT_999'
         small_payload = '=== UNIFIED DIFF ===\n+x\n\n=== PRIOR COLD REVIEWS ON THIS PR ===\n' + sentinel + '\n'
