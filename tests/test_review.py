@@ -875,9 +875,18 @@ class Review(unittest.TestCase):
                 ])
         good = json.dumps({'status': 'SUCCESS', 'structured_output': {
             'fixable': True, 'summary': 'Use fallback feed', 'pr_title': 'fix(brief): replace 403 feed',
-            'replacements': [],
-            'feed_url_updates': [{'key': RW, 'url': 'https://fixed.example/rss'}],
-            'sources_updates': {'weather_provider': '', 'feed_options': []},
+            'replacements': [{'old_key': RW, 'new_key': 'feed:long-reads:Rest of World Alt'}],
+            'feed_url_updates': [{'key': 'feed:long-reads:Rest of World Alt',
+                                  'url': 'https://fixed.example/rss.xml'}],
+            'sources_updates': {
+                'weather_provider': 'open-meteo',
+                'feed_options': [
+                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'url_contains', 'value': ''},
+                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'max_age_hours', 'value': '72'},
+                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'max_items', 'value': '3'},
+                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'stop_before_heading', 'value': 'Related'},
+                ],
+            },
             'edits': [],
         }})
         with hp('subprocess.run',
@@ -885,14 +894,15 @@ class Review(unittest.TestCase):
             plan = run_healer_agent('CONTEXT', models='agy')
             self.assertTrue(plan['fixable'])
             self.assertEqual(plan['feed_url_updates'], [
-                {'key': RW, 'url': 'https://fixed.example/rss'},
+                {'key': 'feed:long-reads:Rest of World Alt', 'url': 'https://fixed.example/rss.xml'},
             ])
             args = mock_run.call_args.args[0]
             self.assertIn('--settings', args)
             self.assertIn(HEALER_AGY_DENY_SETTINGS, args)
 
         # Structured sources.yaml updates (replacements, feed_url_updates, weather_provider, feed_options)
-        # work cleanly with edits=[] from the redacted JSON context snapshot (local PyYAML + Docker script).
+        # work cleanly end-to-end from parse_healer_json/run_healer_agent output through apply_structured_edits
+        # (testing idempotent validation of cleared None and int options) AND Docker UPDATE_FEED_URLS_SCRIPT.
         yaml_base = {
             'kindle-brief/sources.yaml': (
                 'title: Brief\n'
@@ -927,23 +937,16 @@ class Review(unittest.TestCase):
             [{'path': 'kindle-brief/brief/fetch.py', 'action': 'replace',
               'old_text': 'W_URL = "https://api.open-meteo.com/v1/forecast"',
               'new_text': 'W_URL = "https://api.open-meteo.com/v1/forecast"  # ok'}],
-            feed_url_updates=[{'key': 'feed:long-reads:Rest of World Alt',
-                               'url': 'https://fixed.example/rss.xml'}],
-            replacements=[{'old_key': RW, 'new_key': 'feed:long-reads:Rest of World Alt'}],
-            sources_updates={
-                'weather_provider': 'open-meteo',
-                'feed_options': [
-                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'url_contains', 'value': ''},
-                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'max_age_hours', 'value': '72'},
-                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'stop_before_heading', 'value': 'Related'},
-                ],
-            },
+            feed_url_updates=plan['feed_url_updates'],
+            replacements=plan['replacements'],
+            sources_updates=plan['sources_updates'],
         )
         new_yaml_txt = upd_url['kindle-brief/sources.yaml'].decode('utf-8')
         self.assertIn('Rest of World Alt', new_yaml_txt)
         self.assertIn('https://fixed.example/rss.xml', new_yaml_txt)
         self.assertIn('provider: open-meteo', new_yaml_txt)
         self.assertIn('max_age_hours: 72', new_yaml_txt)
+        self.assertIn('max_items: 3', new_yaml_txt)
         self.assertIn('stop_before_heading: Related', new_yaml_txt)
         self.assertNotIn('url_contains', new_yaml_txt)
         self.assertNotIn('secret-sub', new_yaml_txt)

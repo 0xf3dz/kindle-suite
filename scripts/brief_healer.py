@@ -1336,7 +1336,7 @@ def _validate_sources_updates(sources_updates):
     allowed_fields = ('url_contains', 'max_age_hours', 'stop_before_heading', 'max_items')
     for opt in raw_opts:
         if (not isinstance(opt, dict) or not isinstance(opt.get('key'), str)
-                or not isinstance(opt.get('field'), str) or not isinstance(opt.get('value'), str)):
+                or not isinstance(opt.get('field'), str) or 'value' not in opt):
             raise ValueError('Invalid sources_updates.feed_options entry.')
         key = _validate_feed_key(opt['key'], 'feed_options.key')
         field = opt['field']
@@ -1346,17 +1346,26 @@ def _validate_sources_updates(sources_updates):
             raise ValueError(f'Duplicate feed_options entry for {key}.{field}')
         seen.add((key, field))
         raw_val = opt['value']
-        if any(ch in raw_val for ch in ('\0', '\r', '\n')) or '<redacted' in raw_val:
-            raise ValueError(f'Invalid feed_options value for {key}.{field}')
-        stripped = raw_val.strip()
-        if not stripped:
+        if raw_val is None:
             parsed_val = None
-        elif field in ('max_age_hours', 'max_items'):
-            if not re.fullmatch(r'[1-9][0-9]*', stripped):
+        elif field in ('max_age_hours', 'max_items') and _is_int(raw_val):
+            if raw_val <= 0:
                 raise ValueError(f'feed_options {field} must be a positive integer for {key}')
-            parsed_val = int(stripped)
-        else:
             parsed_val = raw_val
+        elif isinstance(raw_val, str):
+            if any(ch in raw_val for ch in ('\0', '\r', '\n')) or '<redacted' in raw_val:
+                raise ValueError(f'Invalid feed_options value for {key}.{field}')
+            stripped = raw_val.strip()
+            if not stripped:
+                parsed_val = None
+            elif field in ('max_age_hours', 'max_items'):
+                if not re.fullmatch(r'[1-9][0-9]*', stripped):
+                    raise ValueError(f'feed_options {field} must be a positive integer for {key}')
+                parsed_val = int(stripped)
+            else:
+                parsed_val = raw_val
+        else:
+            raise ValueError(f'Invalid feed_options value type for {key}.{field}')
         validated_opts.append({'key': key, 'field': field, 'value': parsed_val})
     return {'weather_provider': weather_provider, 'feed_options': validated_opts}
 
