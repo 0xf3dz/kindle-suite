@@ -22,6 +22,28 @@ local function readJSON(path)
     end
 end
 
+local function matchesBook(path, expected)
+    if type(expected) ~= "string" or #expected ~= 64 or not expected:match("^[0-9a-f]+$") then
+        return false
+    end
+    -- Hash stdin so filenames cannot be interpreted as options or affect the output.
+    -- Require an explicit success marker because LuaJIT may not report the exit status.
+    local quoted = "'" .. path:gsub("'", "'\\''") .. "'"
+    local pipe = io.popen("sha256sum < " .. quoted .. " && echo OK", "r")
+    if not pipe then return false end
+    local line, status = pipe:read("*l", "*l")
+    pipe:close()
+    return status == "OK" and line:match("^([0-9a-f]+)%s") == expected
+end
+
+function BookGlossary:verifyBook()
+    if not self.store then return false end
+    if matchesBook(self.document.file, self.store.book) then return true end
+    -- A USB or scp replacement can happen while the reader is still open.
+    self:onCloseDocument()
+    return false
+end
+
 local function notify(text)
     UIManager:show(InfoMessage:new{ text = text, timeout = 2 })
 end
@@ -84,7 +106,7 @@ function BookGlossary:lookup(dict, word, boxes, highlight, link, on_close)
 end
 
 function BookGlossary:retry(after)
-    if not self.store then return end
+    if not self:verifyBook() then return "Book glossary unavailable." end
     if self.worker then return "Glossary lookup in progress." end
     local job = self.store:pending(after)
     if not job then return "No queued glossary lookups for this book." end
@@ -117,22 +139,25 @@ end
 function BookGlossary:init()
     local path = self.document.file
     if not path:lower():match("%.epub$") then return end
-    self.store = Store.open(settings .. ".sqlite3", readJSON(path .. ".glossary.json"))
+    local seed = readJSON(path .. ".glossary.json")
+    if not seed or not matchesBook(path, seed.book) then return end
+    self.store = Store.open(settings .. ".sqlite3", seed)
     if not self.store then return end
     self.ui.menu:registerToMainMenu(self)
     local dict = self.ui.dictionary
     self.original_lookup = dict.onLookupWord
     dict.onLookupWord = function(receiver, text, sane, ...)
         local word = Store.trim(text or "")
-        if word == "" then
+        if word == "" or not self:verifyBook() then
             return self.original_lookup(receiver, text, sane, ...)
         end
         return self:lookup(receiver, word, ...)
     end
     dict:addToDictButtons{
         id = "bookglossary_redefine", text = "Redefine in context", conditional = true,
-        show_func = function(popup) return popup.results.glossary_term ~= nil end,
+        show_func = function(popup) return self.store ~= nil and popup.results.glossary_term ~= nil end,
         callback = function(popup)
+            if not self:verifyBook() then return end
             self:enqueue(popup.results.glossary_term, popup.word, popup.highlight, true)
             notify(self:retry())
         end,

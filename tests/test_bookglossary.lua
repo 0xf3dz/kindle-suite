@@ -84,4 +84,83 @@ assert(not Service.matchesHost("books.example.org", san))
 assert(not Service.matchesHost("a.b.books.example.org", san))
 assert(not Service.matchesHost("reader.example.org.invalid", san))
 assert(not Service.matchesHost("reader.example.org", nil))
-print("book glossary: offline cache, queue and TLS names passed")
+-- Exercise main.lua with real file bytes and SQLite, substituting only the reader
+-- environment, decoded JSON fixtures and network transport.
+local database = os.tmpname()
+local book = database .. " 'reader'.epub"
+local function replaceBook(bytes)
+    local file = assert(io.open(book, "wb"))
+    assert(file:write(bytes))
+    assert(file:close())
+end
+-- SHA-256 of abc. The adjacent sidecar stays unchanged throughout the test.
+seed.book = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+local config = {url = "https://books.example.org/define", token = "test-token"}
+package.loaded.datastorage = {getSettingsDir = function() return "/settings" end}
+package.loaded.util = {readFromFile = function(name)
+    if name == book .. ".glossary.json" then return seed end
+    if name == "/settings/book_glossary.json" then return config end
+end}
+package.loaded.json = {decode = function(data) return data end}
+package.loaded["ui/widget/container/widgetcontainer"] = {extend = function(_, class) return class end}
+package.loaded["ui/widget/dictquicklookup"] = {window_list = {}}
+package.loaded["ui/widget/infomessage"] = {}
+package.loaded["ui/network/manager"] = {isConnected = function() return true end}
+package.loaded["ui/trapper"] = {}
+package.loaded["ui/uimanager"] = {}
+package.loaded["ffi/utf8proc"] = {}
+local openStore = Store.open
+Store.open = function(_, data) return openStore(database, data) end
+local requests = 0
+Service.start = function(_, payload)
+    requests = requests + 1
+    assert(payload.book == seed.book and payload.term == "pending")
+end
+local Plugin = dofile("koreader/bookglossary.koplugin/main.lua")
+local function native(_, word) return "native:" .. word end
+local function openReader()
+    local dict = {onLookupWord = native, addToDictButtons = function(self, button) self.button = button end}
+    local ui = {dictionary = dict, menu = {registerToMainMenu = function() end}}
+    local plugin = setmetatable({document = {file = book}, ui = ui}, {__index = Plugin})
+    plugin:init()
+    return plugin, dict
+end
+
+-- Positive control: the correct edition activates the plugin and can retry a job.
+replaceBook("abc")
+local plugin, dict = openReader()
+assert(plugin.store and dict.onLookupWord ~= native and dict.button)
+assert(select(2, plugin.store:lookup("Chat")) == "A bar.")
+plugin.store:enqueue("pending", "Original edition context", false)
+plugin:onReaderReady()
+assert(requests == 1)
+
+-- Neither a known term nor a miss may reach the glossary after replacement.
+Store.lookup = function() error("Unexpected glossary lookup for replacement EPUB") end
+Store.enqueue = function() error("Unexpected enqueue for replacement EPUB") end
+replaceBook("xyz")
+plugin:onNetworkConnected()
+assert(not plugin.store and dict.onLookupWord == native and requests == 1)
+assert(dict:onLookupWord("Chat") == "native:Chat")
+assert(dict:onLookupWord("unknown") == "native:unknown")
+
+-- Reopening the replacement must not install hooks or process the old queue.
+plugin, dict = openReader()
+assert(not plugin.store and dict.onLookupWord == native and not dict.button)
+plugin:onReaderReady()
+plugin:onNetworkConnected()
+plugin:retry()
+assert(dict:onLookupWord("Chat") == "native:Chat")
+assert(dict:onLookupWord("unknown") == "native:unknown")
+assert(requests == 1)
+
+-- A replacement immediately before a lookup must also fall back to native.
+replaceBook("abc")
+plugin, dict = openReader()
+assert(plugin.store and dict.onLookupWord ~= native)
+replaceBook("xyz")
+assert(dict:onLookupWord("unknown") == "native:unknown")
+assert(not plugin.store and dict.onLookupWord == native and requests == 1)
+assert(os.remove(book))
+assert(os.remove(database))
+print("book glossary: offline cache, queue, TLS names and EPUB identity passed")
