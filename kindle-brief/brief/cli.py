@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -24,6 +27,50 @@ def _default_output_path(tz_name: str, out_dir: Path, now_utc: datetime) -> Path
     return out_dir / f"Daily-Brief-{iso_date}.epub"
 
 
+def _write_health_report(health_out: Path | None, report: dict) -> None:
+    if health_out is None:
+        return
+    health_out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w", dir=health_out.parent, delete=False, encoding="utf-8"
+    ) as handle:
+        json.dump(report, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+        temp_name = handle.name
+    os.replace(temp_name, health_out)
+
+
+def _dedupe_failures(diagnostics: list[dict[str, object]]) -> list[dict[str, object]]:
+    seen: set[str] = set()
+    deduped: list[dict[str, object]] = []
+    for item in diagnostics:
+        key = str(item.get("key", ""))
+        if key and key not in seen:
+            seen.add(key)
+            deduped.append(item)
+    return deduped
+
+
+def _ensure_distinct_health_path(
+    health_out: Path | None,
+    protected_paths: list[Path | None],
+    *,
+    reserve_default_out: bool = False,
+) -> None:
+    if health_out is None:
+        return
+    resolved_health = health_out.resolve()
+    if resolved_health.suffix.lower() == ".epub":
+        raise ValueError(f"--health-out must not target an EPUB file: {health_out}")
+    if reserve_default_out:
+        out_dir = Path("out").resolve()
+        if resolved_health == out_dir or out_dir in resolved_health.parents:
+            raise ValueError(f"--health-out must not write inside default output directory: {health_out}")
+    for other in protected_paths:
+        if other is not None and resolved_health == other.resolve():
+            raise ValueError(f"--health-out conflicts with existing target path: {other}")
+
+
 def _run_build(
     *,
     config_path: Path,
@@ -32,68 +79,146 @@ def _run_build(
     ignore_state: bool,
     save_state: bool,
     send: bool,
+    health_out: Path | None = None,
+    env_path: Path | None = None,
 ) -> int:
-    brief_cfg = load_config(config_path)
-    state = StateStore(state_path)
-    seen_urls = set() if ignore_state else state.seen_urls()
+    _ensure_distinct_health_path(
+        health_out,
+        [config_path, state_path, env_path, output_path],
+        reserve_default_out=output_path is None,
+    )
     now_utc = datetime.now(tz=timezone.utc)
+    diagnostics: list[dict[str, object]] = []
+    feed_stats: dict[str, dict[str, object]] = {}
+    write_health = health_out
+    report: dict = {
+        "timestamp": now_utc.isoformat(),
+        "ok": False,
+        "dry_run": not send and not save_state,
+        "total_items": 0,
+        "total_words": 0,
+        "weather_enabled": False,
+        "weather_ok": False,
+        "weather_source": None,
+        "surf_enabled": False,
+        "surf_ok": False,
+        "surf_spots": 0,
+        "sections": {},
+        "feeds": {},
+        "failures": [],
+        "fatal_error": None,
+    }
+    stage = "build"
+    try:
+        brief_cfg = load_config(config_path)
+        target_path = output_path or _default_output_path(
+            brief_cfg.timezone, Path("out"), now_utc
+        )
+        try:
+            _ensure_distinct_health_path(health_out, [target_path])
+        except ValueError:
+            write_health = None
+            raise
+        report["weather_enabled"] = bool(brief_cfg.weather.enabled)
+        report["surf_enabled"] = bool(brief_cfg.surf.enabled)
+        state = StateStore(state_path)
+        seen_urls = set() if ignore_state else state.seen_urls()
 
-    with httpx.Client(
-        headers={"User-Agent": USER_AGENT},
-        timeout=httpx.Timeout(20.0, connect=10.0),
-    ) as client:
-        weather = fetch_weather(client, brief_cfg.weather)
-        surf = fetch_surf(client, brief_cfg.surf)
-        raw_by_section = [
-            (
-                section,
-                fetch_section_items(client, brief_cfg, section, now_utc, seen_urls),
-            )
-            for section in brief_cfg.sections
-        ]
+        with httpx.Client(
+            headers={"User-Agent": USER_AGENT},
+            timeout=httpx.Timeout(20.0, connect=10.0),
+        ) as client:
+            weather = fetch_weather(client, brief_cfg.weather, diagnostics=diagnostics)
+            surf = fetch_surf(client, brief_cfg.surf, diagnostics=diagnostics)
+            raw_by_section = [
+                (
+                    section,
+                    fetch_section_items(
+                        client,
+                        brief_cfg,
+                        section,
+                        now_utc,
+                        seen_urls,
+                        diagnostics=diagnostics,
+                        feed_stats=feed_stats,
+                    ),
+                )
+                for section in brief_cfg.sections
+            ]
 
-    sections = organize_sections(brief_cfg, raw_by_section)
-    if not sections:
-        print("No new items found; skipping EPUB build.")
+        report["weather_ok"] = weather is not None
+        report["weather_source"] = weather.source_label if weather else None
+        report["surf_spots"] = len(surf)
+        report["surf_ok"] = (
+            bool(surf)
+            and len(surf) == len(brief_cfg.surf.spots)
+            and all((s.wave_height_m is not None or s.swell_height_m is not None) for s in surf)
+        )
+        report["feeds"] = feed_stats
+        sections = organize_sections(brief_cfg, raw_by_section)
+        report["sections"] = {sec.config.id: len(sec.items) for sec in sections}
+        if not sections:
+            print("No new items found; skipping EPUB build.")
+            report["ok"] = True
+            return 0
+
+        issue_number = state.next_issue_number()
+
+        build_epub(
+            brief_cfg=brief_cfg,
+            issue_number=issue_number,
+            now_utc=now_utc,
+            weather=weather,
+            surf=surf,
+            sections=sections,
+            output_path=target_path,
+        )
+
+        total_items = sum(len(s.items) for s in sections)
+        total_words = sum(s.word_count for s in sections)
+        report["total_items"] = total_items
+        report["total_words"] = total_words
+        print(
+            f"Built {target_path} (issue #{issue_number}, {total_items} items, {total_words} words)"
+        )
+        for sec in sections:
+            print(f"  - {sec.config.title}: {len(sec.items)} items, {sec.word_count} words")
+
+        if send:
+            stage = "delivery"
+            send_epub_to_kindle(target_path)
+            print(f"Sent {target_path.name} via SMTP.")
+
+        if save_state:
+            stage = "build"
+            urls = [item.canonical_url for sec in sections for item in sec.items]
+            state.record_issue(urls, now_utc)
+            state.save()
+            print(f"Updated {state_path} ({len(state.seen)} tracked URLs).")
+
+        report["ok"] = True
         return 0
-
-    target_path = output_path or _default_output_path(
-        brief_cfg.timezone, Path("out"), now_utc
-    )
-    issue_number = state.next_issue_number()
-
-    build_epub(
-        brief_cfg=brief_cfg,
-        issue_number=issue_number,
-        now_utc=now_utc,
-        weather=weather,
-        surf=surf,
-        sections=sections,
-        output_path=target_path,
-    )
-
-    total_items = sum(len(s.items) for s in sections)
-    total_words = sum(s.word_count for s in sections)
-    print(f"Built {target_path} (issue #{issue_number}, {total_items} items, {total_words} words)")
-    for sec in sections:
-        print(f"  - {sec.config.title}: {len(sec.items)} items, {sec.word_count} words")
-
-    if send:
-        send_epub_to_kindle(target_path)
-        print(f"Sent {target_path.name} via SMTP.")
-
-    if save_state:
-        urls = [item.canonical_url for sec in sections for item in sec.items]
-        state.record_issue(urls, now_utc)
-        state.save()
-        print(f"Updated {state_path} ({len(state.seen)} tracked URLs).")
-
-    return 0
+    except Exception as exc:
+        code = getattr(exc, "smtp_code", None)
+        if code is None and isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+            code = int(exc.response.status_code)
+        fatal: dict[str, object] = {
+            "key": "delivery:smtp" if stage == "delivery" else "build:fatal",
+            "kind": "delivery" if stage == "delivery" else "build",
+            "source": "smtp" if stage == "delivery" else "kindle-brief",
+            "error_class": type(exc).__name__,
+        }
+        if isinstance(code, int):
+            fatal["status_code"] = code
+        report["fatal_error"] = fatal
+        raise
+    finally:
+        report["feeds"] = feed_stats
+        report["failures"] = _dedupe_failures(diagnostics)
+        _write_health_report(write_health, report)
 
 
 def main(argv: list[str] | None = None) -> int:
-    load_dotenv_if_present(Path(".env"))
-
     parser = argparse.ArgumentParser(
         prog="kindle-brief",
         description="Deterministic daily news brief generator for Kindle EPUB",
@@ -107,7 +232,9 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(cmd_name, help=help_text)
         p.add_argument("--config", type=Path, default=Path("sources.yaml"))
         p.add_argument("--state", type=Path, default=Path("state.json"))
+        p.add_argument("--env-file", type=Path, default=Path(".env"))
         p.add_argument("--out", type=Path, default=None)
+        p.add_argument("--health-out", type=Path, default=None)
         p.add_argument(
             "--ignore-state",
             action="store_true",
@@ -120,9 +247,11 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     p_send = sub.add_parser("send", help="Send an existing EPUB file to Kindle via SMTP")
+    p_send.add_argument("--env-file", type=Path, default=Path(".env"))
     p_send.add_argument("epub_path", type=Path)
 
     args = parser.parse_args(argv)
+    load_dotenv_if_present(args.env_file)
 
     if args.command == "send":
         send_epub_to_kindle(args.epub_path)
@@ -137,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
             ignore_state=args.ignore_state,
             save_state=not args.dry_run,
             send=False,
+            health_out=args.health_out,
+            env_path=args.env_file,
         )
 
     if args.command == "run":
@@ -147,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
             ignore_state=args.ignore_state,
             save_state=not args.dry_run,
             send=not args.dry_run,
+            health_out=args.health_out,
+            env_path=args.env_file,
         )
 
     return 1

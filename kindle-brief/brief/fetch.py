@@ -378,7 +378,51 @@ def _bom_period(root: ET.Element, area: str, date: str) -> ET.Element:
     raise ValueError(f"No BOM forecast for {area} on {date}")
 
 
-def _fetch_bom_weather(cfg: WeatherConfig) -> WeatherReport:
+def _safe_url_host(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        return (parsed.hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _record_diagnostic(
+    diagnostics: list[dict[str, object]] | None,
+    *,
+    key: str,
+    kind: str,
+    source: str,
+    exc: BaseException | None = None,
+    error_class: str = "",
+    status_code: int | None = None,
+    section: str = "",
+    url: str = "",
+) -> None:
+    if diagnostics is None:
+        return
+    cls = error_class or (type(exc).__name__ if exc is not None else "Error")
+    code = status_code
+    if code is None and isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        code = int(exc.response.status_code)
+    entry: dict[str, object] = {
+        "key": key,
+        "kind": kind,
+        "source": source,
+        "error_class": cls,
+    }
+    if code is not None:
+        entry["status_code"] = code
+    if section:
+        entry["section"] = section
+    host = _safe_url_host(url) if url else ""
+    if host:
+        entry["host"] = host
+    diagnostics.append(entry)
+
+
+def _fetch_bom_weather(
+    cfg: WeatherConfig, diagnostics: list[dict[str, object]] | None = None
+) -> WeatherReport:
     date = datetime.now(ZoneInfo(cfg.timezone)).date().isoformat()
     with ftplib.FTP("ftp.bom.gov.au", timeout=12) as ftp:
         ftp.login()
@@ -399,6 +443,14 @@ def _fetch_bom_weather(cfg: WeatherConfig) -> WeatherReport:
             uv = region.findtext("text[@type='uv_alert']", "")
         except (*ftplib.all_errors, ET.ParseError, ValueError) as exc:
             print(f"Warning: BOM district forecast unavailable: {exc}", file=sys.stderr)
+            _record_diagnostic(
+                diagnostics,
+                key="weather:bom-district",
+                kind="weather",
+                source="bom-district",
+                exc=exc,
+                url="ftp://ftp.bom.gov.au/",
+            )
 
     high = town.findtext("element[@type='air_temperature_maximum']")
     low = town.findtext("element[@type='air_temperature_minimum']")
@@ -437,20 +489,40 @@ def _fetch_open_meteo_weather(client: httpx.Client, cfg: WeatherConfig) -> Weath
     )
 
 
-def fetch_weather(client: httpx.Client, cfg: WeatherConfig) -> WeatherReport | None:
+def fetch_weather(
+    client: httpx.Client,
+    cfg: WeatherConfig,
+    diagnostics: list[dict[str, object]] | None = None,
+) -> WeatherReport | None:
     if not cfg.enabled:
         return None
     if cfg.provider == "bom":
         try:
-            return _fetch_bom_weather(cfg)
-        except (*ftplib.all_errors, ET.ParseError, ValueError, KeyError) as exc:
+            return _fetch_bom_weather(cfg, diagnostics=diagnostics)
+        except (*ftplib.all_errors, ET.ParseError, ValueError, KeyError, OSError) as exc:
             print(f"Warning: BOM forecast unavailable: {exc}", file=sys.stderr)
+            _record_diagnostic(
+                diagnostics,
+                key="weather:bom",
+                kind="weather",
+                source="bom",
+                exc=exc,
+                url="ftp://ftp.bom.gov.au/",
+            )
             if not (cfg.latitude or cfg.longitude):
                 return None
     try:
         return _fetch_open_meteo_weather(client, cfg)
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
         print(f"Warning: Open-Meteo forecast unavailable: {exc}", file=sys.stderr)
+        _record_diagnostic(
+            diagnostics,
+            key="weather:open-meteo",
+            kind="weather",
+            source="open-meteo",
+            exc=exc,
+            url="https://api.open-meteo.com/v1/forecast",
+        )
         return None
 
 
@@ -461,7 +533,11 @@ def _deg_to_compass(deg: float | None) -> str:
     return dirs[int(((deg + 22.5) % 360) // 45)]
 
 
-def fetch_surf(client: httpx.Client, cfg: SurfConfig) -> list[SurfSpotReport]:
+def fetch_surf(
+    client: httpx.Client,
+    cfg: SurfConfig,
+    diagnostics: list[dict[str, object]] | None = None,
+) -> list[SurfSpotReport]:
     if not cfg.enabled or not cfg.spots:
         return []
     lats = ",".join(f"{s.latitude:.4f}" for s in cfg.spots)
@@ -497,32 +573,91 @@ def fetch_surf(client: httpx.Client, cfg: SurfConfig) -> list[SurfSpotReport]:
             wind_resp.raise_for_status()
             wind_raw = wind_resp.json()
             wind_list = wind_raw if isinstance(wind_raw, list) else [wind_raw]
-        except Exception:
+        except Exception as exc:
+            _record_diagnostic(
+                diagnostics,
+                key="surf:open-meteo-wind",
+                kind="surf",
+                source="open-meteo-wind",
+                exc=exc,
+                url="https://api.open-meteo.com/v1/forecast",
+            )
             wind_list = []
 
         reports: list[SurfSpotReport] = []
+        missing_marine = False
+        missing_wind = False
         for idx, spot in enumerate(cfg.spots):
-            m_daily = (marine_list[idx].get("daily") or {}) if idx < len(marine_list) else {}
-            w_daily = (wind_list[idx].get("daily") or {}) if idx < len(wind_list) else {}
+            m_daily = (marine_list[idx].get("daily") or {}) if idx < len(marine_list) and isinstance(marine_list[idx], dict) else {}
 
             def _first(d: dict, key: str) -> float | None:
-                vals = d.get(key) or []
-                return float(vals[0]) if vals and vals[0] is not None else None
+                vals = d.get(key)
+                if not isinstance(vals, list) or not vals or vals[0] is None:
+                    return None
+                return float(vals[0])
 
+            wave_h = _first(m_daily, "wave_height_max")
+            swell_h = _first(m_daily, "swell_wave_height_max")
+            if wave_h is None and swell_h is None:
+                missing_marine = True
+            wind_kn: float | None = None
+            wind_dir = ""
+            try:
+                w_entry = wind_list[idx] if idx < len(wind_list) else None
+                if not isinstance(w_entry, dict):
+                    raise TypeError("invalid wind entry")
+                w_daily = w_entry.get("daily")
+                if not isinstance(w_daily, dict):
+                    raise TypeError("invalid wind daily payload")
+                wind_kn = _first(w_daily, "wind_speed_10m_max")
+                wind_dir = _deg_to_compass(_first(w_daily, "wind_direction_10m_dominant"))
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                wind_kn = None
+                wind_dir = ""
+            if wind_kn is None:
+                missing_wind = True
             reports.append(
                 SurfSpotReport(
                     name=spot.name,
-                    wave_height_m=_first(m_daily, "wave_height_max"),
-                    swell_height_m=_first(m_daily, "swell_wave_height_max"),
+                    wave_height_m=wave_h,
+                    swell_height_m=swell_h,
                     wave_period_s=_first(m_daily, "wave_period_max"),
                     wave_dir=_deg_to_compass(_first(m_daily, "wave_direction_dominant")),
-                    wind_kn=_first(w_daily, "wind_speed_10m_max"),
-                    wind_dir=_deg_to_compass(_first(w_daily, "wind_direction_10m_dominant")),
+                    wind_kn=wind_kn,
+                    wind_dir=wind_dir,
                 )
+            )
+        if missing_marine:
+            _record_diagnostic(
+                diagnostics,
+                key="surf:open-meteo-marine",
+                kind="surf",
+                source="open-meteo-marine",
+                error_class="IncompleteSurfDataError",
+                url="https://marine-api.open-meteo.com/v1/marine",
+            )
+        if missing_wind and not any(
+            d.get("key") == "surf:open-meteo-wind" for d in (diagnostics or [])
+        ):
+            _record_diagnostic(
+                diagnostics,
+                key="surf:open-meteo-wind",
+                kind="surf",
+                source="open-meteo-wind",
+                error_class="IncompleteWindDataError",
+                url="https://api.open-meteo.com/v1/forecast",
             )
         return reports
     except Exception as exc:
         print(f"Warning: surf fetch failed: {exc}", file=sys.stderr)
+        _record_diagnostic(
+            diagnostics,
+            key="surf:open-meteo-marine",
+            kind="surf",
+            source="open-meteo-marine",
+            exc=exc,
+            url="https://marine-api.open-meteo.com/v1/marine",
+        )
         return []
 
 def _fetch_datawrapper_png(
@@ -604,7 +739,12 @@ def _restore_chart_placeholders(
 
 
 def _extract_web_article(
-    client: httpx.Client, url: str
+    client: httpx.Client,
+    url: str,
+    *,
+    source: str = "",
+    section: str = "",
+    diagnostics: list[dict[str, object]] | None = None,
 ) -> tuple[str | None, dict[str, EmbeddedImage]]:
     try:
         resp = client.get(url, follow_redirects=True)
@@ -619,9 +759,33 @@ def _extract_web_article(
             include_tables=True,
             favor_recall=True,
         )
+        if not extracted or not extracted.strip():
+            label = source or extract_domain(url)
+            key = f"extract:{section}:{label}" if section else f"extract:{label}"
+            _record_diagnostic(
+                diagnostics,
+                key=key,
+                kind="extract",
+                source=label,
+                section=section,
+                url=url,
+                error_class="EmptyExtractionError",
+            )
+            return None, {}
         return extracted, placeholders
     except Exception as exc:
-        print(f"Warning: article extraction failed for {url}: {exc}", file=sys.stderr)
+        print(f"Warning: article extraction failed for {_safe_url_host(url)}: {type(exc).__name__}", file=sys.stderr)
+        label = source or extract_domain(url)
+        key = f"extract:{section}:{label}" if section else f"extract:{label}"
+        _record_diagnostic(
+            diagnostics,
+            key=key,
+            kind="extract",
+            source=label,
+            section=section,
+            url=url,
+            exc=exc,
+        )
         return None, {}
 
 
@@ -631,10 +795,13 @@ def fetch_section_items(
     section: SectionConfig,
     now_utc: datetime,
     seen_urls: set[str],
+    diagnostics: list[dict[str, object]] | None = None,
+    feed_stats: dict[str, dict[str, object]] | None = None,
 ) -> list[ArticleItem]:
     items: list[ArticleItem] = []
 
     for feed_cfg in section.feeds:
+        before = len(diagnostics) if diagnostics is not None else 0
         feed_items = _fetch_single_feed(
             client=client,
             brief_cfg=brief_cfg,
@@ -642,7 +809,19 @@ def fetch_section_items(
             feed_cfg=feed_cfg,
             now_utc=now_utc,
             seen_urls=seen_urls,
+            diagnostics=diagnostics,
         )
+        if feed_stats is not None:
+            feed_key = f"feed:{section.id}:{feed_cfg.name}"
+            failed = diagnostics is not None and any(
+                d.get("key") == feed_key for d in diagnostics[before:]
+            )
+            feed_stats[feed_key] = {
+                "section": section.id,
+                "name": feed_cfg.name,
+                "ok": not failed,
+                "items": len(feed_items),
+            }
         items.extend(feed_items)
 
     return items
@@ -655,15 +834,64 @@ def _fetch_single_feed(
     feed_cfg: FeedConfig,
     now_utc: datetime,
     seen_urls: set[str],
+    diagnostics: list[dict[str, object]] | None = None,
 ) -> list[ArticleItem]:
+    feed_key = f"feed:{section.id}:{feed_cfg.name}"
     try:
         resp = client.get(feed_cfg.url, follow_redirects=True)
         resp.raise_for_status()
     except Exception as exc:
-        print(f"Warning: feed fetch failed for {feed_cfg.name} ({feed_cfg.url}): {exc}", file=sys.stderr)
+        print(f"Warning: feed fetch failed for {feed_cfg.name} ({_safe_url_host(feed_cfg.url)}): {type(exc).__name__}", file=sys.stderr)
+        _record_diagnostic(
+            diagnostics,
+            key=feed_key,
+            kind="feed",
+            source=feed_cfg.name,
+            section=section.id,
+            url=feed_cfg.url,
+            exc=exc,
+        )
+        return []
+
+    if not resp.content.strip():
+        print(f"Warning: empty feed response for {feed_cfg.name} ({_safe_url_host(feed_cfg.url)})", file=sys.stderr)
+        _record_diagnostic(
+            diagnostics,
+            key=feed_key,
+            kind="feed",
+            source=feed_cfg.name,
+            section=section.id,
+            url=feed_cfg.url,
+            error_class="EmptyFeedError",
+        )
         return []
 
     parsed = feedparser.parse(resp.content)
+    if parsed.bozo and not parsed.entries:
+        bozo_exc = getattr(parsed, "bozo_exception", None)
+        print(f"Warning: feed parse failed for {feed_cfg.name} ({_safe_url_host(feed_cfg.url)}): {type(bozo_exc).__name__ if bozo_exc else 'MalformedFeedError'}", file=sys.stderr)
+        _record_diagnostic(
+            diagnostics,
+            key=feed_key,
+            kind="feed",
+            source=feed_cfg.name,
+            section=section.id,
+            url=feed_cfg.url,
+            error_class=type(bozo_exc).__name__ if bozo_exc else "MalformedFeedError",
+        )
+        return []
+    if not (parsed.get("version") or "").strip() and not parsed.entries:
+        print(f"Warning: unrecognized feed payload for {feed_cfg.name} ({_safe_url_host(feed_cfg.url)})", file=sys.stderr)
+        _record_diagnostic(
+            diagnostics,
+            key=feed_key,
+            kind="feed",
+            source=feed_cfg.name,
+            section=section.id,
+            url=feed_cfg.url,
+            error_class="UnrecognizedFeedError",
+        )
+        return []
     max_age = feed_cfg.max_age_hours or brief_cfg.default_max_age_hours
     cutoff = now_utc - timedelta(hours=max_age)
 
@@ -725,7 +953,13 @@ def _fetch_single_feed(
             )
             word_count = count_words(title) + body_words
         elif section.mode == "full_web":
-            extracted_html, chart_placeholders = _extract_web_article(client, raw_url)
+            extracted_html, chart_placeholders = _extract_web_article(
+                client,
+                raw_url,
+                source=feed_cfg.name,
+                section=section.id,
+                diagnostics=diagnostics,
+            )
             source_html = extracted_html or encoded_html or description_html
             body_xhtml, body_words = sanitize_html_for_epub(
                 source_html,

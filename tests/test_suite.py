@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import subprocess
 import tempfile
@@ -28,6 +29,14 @@ class Feed(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'application/rss+xml')
         self.end_headers()
+        if self.path == '/empty':
+            return
+        if self.path == '/non-feed':
+            self.wfile.write(b'<root><status>ok</status></root>')
+            return
+        if self.path == '/quiet-rss':
+            self.wfile.write(b'<rss version="2.0"><channel><title>Quiet</title></channel></rss>')
+            return
         published = formatdate(usegmt=True)
         self.wfile.write(f'''<rss version="2.0"><channel><title>Local news</title>
           <item><title>Storms off the coast</title><link>https://example.org/storm</link>
@@ -68,6 +77,84 @@ class Suite(unittest.TestCase):
         for section in cfg.sections:
             self.assertTrue(section.feeds)
             self.assertGreater(section.max_items, 0)
+
+    def test_brief_health_report_captures_success_and_feed_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            health_path = folder / 'health.json'
+            env_path = folder / 'custom.env'
+            env_path.write_text('SMTP_FROM=custom@example.org\n')
+            env = dict(PATH=os.environ['PATH'], NO_PROXY='*')
+            with serve(ThreadingHTTPServer(('127.0.0.1', 0), Feed)) as url:
+                config = {
+                    'title': 'Health Gazette',
+                    'weather': {'enabled': False},
+                    'surf': {'enabled': False},
+                    'sections': [{
+                        'id': 'local',
+                        'title': 'Local',
+                        'mode': 'lead',
+                        'feeds': [
+                            {'name': 'Good Wire', 'url': url},
+                            {'name': 'Quiet RSS', 'url': url + '/quiet-rss'},
+                            {'name': 'Empty 200', 'url': url + '/empty'},
+                            {'name': 'Non Feed XML', 'url': url + '/non-feed'},
+                            {'name': 'Broken Wire',
+                             'url': 'http://user:secretpass@127.0.0.1:1/bad.xml?api_key=TOPSECRET'},
+                        ],
+                    }],
+                }
+                (folder / 'sources.yaml').write_text(yaml.safe_dump(config))
+                subprocess.run(
+                    ['kindle-brief', 'build', '--dry-run', '--env-file', str(env_path),
+                     '--out', 'out.epub', '--health-out', str(health_path)],
+                    cwd=folder, env=env, check=True, timeout=30,
+                )
+            raw_health = health_path.read_text()
+            self.assertNotIn('secretpass', raw_health)
+            self.assertNotIn('TOPSECRET', raw_health)
+            report = json.loads(raw_health)
+            self.assertTrue(report['ok'])
+            self.assertEqual(report['total_items'], 1)
+            self.assertIsNone(report['fatal_error'])
+            self.assertEqual(report['feeds']['feed:local:Good Wire']['items'], 2)
+            self.assertTrue(report['feeds']['feed:local:Good Wire']['ok'])
+            self.assertTrue(report['feeds']['feed:local:Quiet RSS']['ok'])
+            self.assertEqual(report['feeds']['feed:local:Quiet RSS']['items'], 0)
+            self.assertFalse(report['feeds']['feed:local:Empty 200']['ok'])
+            self.assertFalse(report['feeds']['feed:local:Non Feed XML']['ok'])
+            self.assertFalse(report['feeds']['feed:local:Broken Wire']['ok'])
+            failures_by_key = {item['key']: item for item in report['failures']}
+            self.assertEqual(
+                set(failures_by_key),
+                {'feed:local:Empty 200', 'feed:local:Non Feed XML', 'feed:local:Broken Wire'},
+            )
+            self.assertEqual(failures_by_key['feed:local:Empty 200']['error_class'], 'EmptyFeedError')
+            self.assertEqual(failures_by_key['feed:local:Non Feed XML']['error_class'], 'UnrecognizedFeedError')
+            self.assertNotIn('error', failures_by_key['feed:local:Broken Wire'])
+            self.assertNotIn('url', failures_by_key['feed:local:Broken Wire'])
+            self.assertIn('error_class', failures_by_key['feed:local:Broken Wire'])
+            # --health-out colliding with state.json or default EPUB (even on malformed config) must not clobber.
+            state_file = folder / 'state.json'
+            state_file.write_text('{"issue_number": 9, "seen": {}}\n')
+            bad_run = subprocess.run(
+                ['kindle-brief', 'build', '--dry-run', '--state', str(state_file),
+                 '--health-out', str(state_file)],
+                cwd=folder, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(bad_run.returncode, 0)
+            self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
+            out_dir = folder / 'out'
+            out_dir.mkdir()
+            existing_epub = out_dir / 'Daily-Brief-2026-12-26.epub'
+            existing_epub.write_bytes(b'PK\x03\x04EXISTING_EPUB_BYTES')
+            (folder / 'sources.yaml').write_text('sections: [invalid: yaml: :\n')
+            bad_epub_run = subprocess.run(
+                ['kindle-brief', 'build', '--dry-run', '--health-out', str(existing_epub)],
+                cwd=folder, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(bad_epub_run.returncode, 0)
+            self.assertEqual(existing_epub.read_bytes(), b'PK\x03\x04EXISTING_EPUB_BYTES')
 
     def test_brief_to_mail_and_kindle(self):
         asyncio.run(self.with_inbox())
