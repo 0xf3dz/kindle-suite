@@ -46,7 +46,6 @@ from scripts.review_worker import (
     needs_workflow_clearance,
     review_once,
     review_pr,
-    suite_e2e_status,
 )
 from scripts.revision_worker import (
     AGY_DENY_SETTINGS as REVISION_AGY_DENY_SETTINGS,
@@ -232,33 +231,13 @@ class Review(unittest.TestCase):
         self.assertFalse(has_existing_verdict(
             [[{'user': {'login': 'github-actions[bot]'}, 'commit_id': 'old', 'state': 'APPROVED'}]], 'h'))
 
-    def test_worker_dispatches_rejection_when_suite_e2e_fails_and_waits_when_pending(self):
+    def test_worker_runs_cold_review_in_parallel_and_skips_idle_fetches(self):
         repo = 'owner/project'
         pr = {'number': 7, 'state': 'open', 'base': {'ref': 'main', 'sha': 'b'},
               'head': {'repo': {'full_name': repo}, 'sha': 'h'}}
-        # Direct unit checks on suite_e2e_status (filtering app, head_sha, latest id, cancelled/pending).
-        with patch('scripts.review_worker.gh_api', return_value={'check_runs': [
-            {'id': 1, 'name': 'Suite E2E', 'app': {'slug': 'third-party'}, 'head_sha': 'h',
-             'status': 'completed', 'conclusion': 'success'},
-            {'id': 2, 'name': 'Suite E2E', 'app': {'slug': 'github-actions'}, 'head_sha': 'other',
-             'status': 'completed', 'conclusion': 'success'},
-        ]}):
-            self.assertEqual(suite_e2e_status(repo, 'h', 'tok'), ('pending', ''))
-        with patch('scripts.review_worker.gh_api', return_value={'check_runs': [
-            {'id': 10, 'name': 'Suite E2E', 'app': {'slug': 'github-actions'}, 'head_sha': 'h',
-             'status': 'completed', 'conclusion': 'failure'},
-            {'id': 11, 'name': 'Suite E2E', 'app': {'slug': 'github-actions'}, 'head_sha': 'h',
-             'status': 'completed', 'conclusion': 'success'},
-        ]}):
-            self.assertEqual(suite_e2e_status(repo, 'h', 'tok'), ('success', ''))
-        with patch('scripts.review_worker.gh_api', return_value={'check_runs': [
-            {'id': 12, 'name': 'Suite E2E', 'app': {'slug': 'github-actions'}, 'head_sha': 'h',
-             'status': 'completed', 'conclusion': 'cancelled'},
-        ]}):
-            self.assertEqual(suite_e2e_status(repo, 'h', 'tok'), ('pending', ''))
-        # Pending Suite E2E skips without calling cold_review or dispatching a verdict.
         state = {}
         clearance = subprocess.CompletedProcess([], 1, stdout='', stderr='')
+        # Normal PR proceeds directly to cold_review in parallel with GitHub Actions Suite E2E.
         with (patch('scripts.review_worker.gh_api', return_value=[[]]),
               patch('scripts.review_worker.ensure_base_commit'),
               patch('scripts.review_worker.run'),
@@ -266,32 +245,14 @@ class Review(unittest.TestCase):
               patch('scripts.review_worker.subprocess.run', return_value=clearance),
               patch('scripts.review_worker.review_diff', return_value='diff --git a/a b/a'),
               patch('scripts.review_worker.build_review_payload', return_value='payload'),
-              patch('scripts.review_worker.suite_e2e_status', return_value=('pending', '')),
-              patch('scripts.review_worker.cold_review') as cold,
-              patch('scripts.review_worker.dispatch_verdict') as dispatch):
-            self.assertFalse(review_pr(repo, pr, Path('key'), 'tok', state))
-            cold.assert_not_called()
-            dispatch.assert_not_called()
-            self.assertEqual(state, {})
-        # Failed Suite E2E dispatches REQUEST_CHANGES without calling cold_review.
-        with (patch('scripts.review_worker.gh_api', return_value=[[]]),
-              patch('scripts.review_worker.ensure_base_commit'),
-              patch('scripts.review_worker.run'),
-              patch('scripts.review_worker.subprocess.check_output', return_value=b'app.py\0'),
-              patch('scripts.review_worker.subprocess.run', return_value=clearance),
-              patch('scripts.review_worker.review_diff', return_value='diff --git a/a b/a'),
-              patch('scripts.review_worker.build_review_payload', return_value='payload'),
-              patch('scripts.review_worker.suite_e2e_status',
-                    return_value=('failure', "GitHub Actions 'Suite E2E' failed (conclusion: failure).")),
-              patch('scripts.review_worker.cold_review') as cold,
+              patch('scripts.review_worker.cold_review',
+                    return_value={'decision': 'APPROVE', 'reason': 'Looks solid.'}) as cold,
               patch('scripts.review_worker.dispatch_verdict') as dispatch):
             self.assertTrue(review_pr(repo, pr, Path('key'), 'tok', state))
-            cold.assert_not_called()
+            cold.assert_called_once_with('payload')
             dispatch.assert_called_once()
-            verdict = dispatch.call_args.args[4]
-            self.assertEqual(verdict['decision'], 'REQUEST_CHANGES')
-            self.assertIn('Suite E2E', verdict['reason'])
-            self.assertIn('7:b:h', state)
+            self.assertEqual(dispatch.call_args.args[4]['decision'], 'APPROVE')
+            self.assertEqual(state['7:b:h']['source'], 'model')
         # Idle polls with zero open PRs perform zero git fetches in both review_once and revise_once.
         with tempfile.TemporaryDirectory() as tmp:
             sp = Path(tmp) / 'state.json'
@@ -318,14 +279,14 @@ class Review(unittest.TestCase):
               patch('scripts.review_worker.run'),
               patch('scripts.review_worker.subprocess.check_output', return_value=b'scripts/review_worker.py\0'),
               patch('scripts.review_worker.subprocess.run', return_value=clearance),
-              patch('scripts.review_worker.suite_e2e_status') as check,
+              patch('scripts.review_worker.cold_review') as cold,
               patch('scripts.review_worker.dispatch_verdict') as dispatch):
             self.assertFalse(review_pr(repo, pr, Path('key'), 'tok', state))
-            check.assert_not_called()
+            cold.assert_not_called()
             dispatch.assert_not_called()
             self.assertEqual(state, {})
 
-    def test_worker_rejects_timeout_and_symlinks(self):
+    def test_worker_rejects_invalid_diffs_and_checks_yml_guards(self):
         repo = 'owner/project'
         pr = {'number': 9, 'state': 'open', 'base': {'ref': 'main', 'sha': 'b'},
               'head': {'repo': {'full_name': repo}, 'sha': 'h'}}
@@ -336,14 +297,13 @@ class Review(unittest.TestCase):
               patch('scripts.review_worker.run'),
               patch('scripts.review_worker.subprocess.check_output', return_value=b'app.py\0'),
               patch('scripts.review_worker.subprocess.run', return_value=clearance),
-              patch('scripts.review_worker.review_diff', return_value='diff --git a/a b/a'),
-              patch('scripts.review_worker.build_review_payload', return_value='payload'),
-              patch('scripts.review_worker.suite_e2e_status',
-                    return_value=('failure', "GitHub Actions 'Suite E2E' failed (conclusion: timed_out).")),
+              patch('scripts.review_worker.review_diff', side_effect=ValueError('Binary change')),
+              patch('scripts.review_worker.cold_review') as cold,
               patch('scripts.review_worker.dispatch_verdict') as dispatch):
             self.assertTrue(review_pr(repo, pr, Path('key'), 'tok', state))
+            cold.assert_not_called()
             self.assertEqual(dispatch.call_args.args[4]['decision'], 'REQUEST_CHANGES')
-            self.assertIn('9:b:h', state)
+            self.assertEqual(state['9:b:h']['source'], 'check')
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(['git', 'init', '-q', tmp], check=True)
             with patch.dict(os.environ, GIT_DIR=str(Path(tmp) / '.git'), GIT_WORK_TREE=tmp):
@@ -355,12 +315,17 @@ class Review(unittest.TestCase):
                 head = git('mktree', data=f'120000 blob {oid}\tlink\n')
                 with self.assertRaises(ValueError):
                     build_review_payload(base, head, 'DIFF')
-        # Verify the actual checks.yml Docker staging step stages regular blobs and rejects symlinked build inputs.
+        # Verify checks.yml permissions, docs-only detection, and symlink-safe GHCR staging step.
         import yaml
         wf = yaml.safe_load((Path(__file__).resolve().parents[1] / '.github/workflows/checks.yml').read_text())
+        self.assertEqual(wf['jobs']['suite']['permissions'], {'contents': 'read', 'packages': 'read'})
+        self.assertIn("github.event_name != 'pull_request'", wf['jobs']['publish-image']['if'])
+        self.assertIn("refs/heads/main", wf['jobs']['publish-image']['if'])
+        detect_step = next(s for s in wf['jobs']['suite']['steps'] if s.get('name') == 'Detect docs-only pull request')
         stage_step = next(s for s in wf['jobs']['suite']['steps'] if s.get('name') == 'Stage minimal Docker build context')
         with tempfile.TemporaryDirectory() as tmp:
             repo_dir, out_ok, out_bad = Path(tmp) / 'repo', Path(tmp) / 'ok', Path(tmp) / 'bad'
+            gh_out = Path(tmp) / 'gh_output'
             repo_dir.mkdir()
             subprocess.run(['git', 'init', '-q', str(repo_dir)], check=True)
             subprocess.run(['git', '-C', str(repo_dir), 'config', 'user.name', 'Test'], check=True)
@@ -370,16 +335,46 @@ class Review(unittest.TestCase):
             (repo_dir / 'scripts/checks.Dockerfile').write_text('FROM scratch\n')
             (repo_dir / 'kindle-brief/pyproject.toml').write_text('[project]\nname="x"\n')
             (repo_dir / 'kindle-brief/uv.lock').write_text('version = 1\n')
+            (repo_dir / 'README.md').write_text('# v1\n')
             subprocess.run(['git', '-C', str(repo_dir), 'add', '.'], check=True)
             subprocess.run(['git', '-C', str(repo_dir), 'commit', '-q', '-m', 'regular'], check=True)
+            base_sha = subprocess.check_output(['git', '-C', str(repo_dir), 'rev-parse', 'HEAD'], text=True).strip()
             res_ok = subprocess.run(
                 ['sh', '-ec', stage_step['run']],
-                cwd=repo_dir, env={**os.environ, 'CHECKS_CTX_DIR': str(out_ok)},
+                cwd=repo_dir,
+                env={**os.environ, 'CHECKS_CTX_DIR': str(out_ok), 'GITHUB_OUTPUT': str(gh_out),
+                     'GITHUB_REPOSITORY': '0xf3dz/kindle-suite'},
                 capture_output=True, text=True,
             )
             self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
             self.assertEqual((out_ok / 'kindle-brief/pyproject.toml').read_text(), '[project]\nname="x"\n')
-            # Replace pyproject.toml with a symlink to /etc/passwd: staging must fail closed before Buildx.
+            self.assertRegex(gh_out.read_text(), r'image=ghcr\.io/0xf3dz/kindle-suite/checks:[0-9a-f]{12}')
+            # Docs-only PR check: README.md -> true; AGENTS.md / .github/x.md / code -> false.
+            for rel_path, expected in (
+                ('README.md', 'docs_only=true'),
+                ('AGENTS.md', 'docs_only=false'),
+                ('.github/notes.md', 'docs_only=false'),
+                ('scripts/notes.md', 'docs_only=false'),
+                ('app.py', 'docs_only=false'),
+            ):
+                subprocess.run(['git', '-C', str(repo_dir), 'reset', '--hard', '-q', base_sha], check=True)
+                subprocess.run(['git', '-C', str(repo_dir), 'clean', '-fdq'], check=True)
+                target = repo_dir / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text('updated\n')
+                subprocess.run(['git', '-C', str(repo_dir), 'add', rel_path], check=True)
+                subprocess.run(['git', '-C', str(repo_dir), 'commit', '-q', '-m', f'edit {rel_path}'], check=True)
+                gh_out.write_text('')
+                det = subprocess.run(
+                    ['sh', '-ec', detect_step['run']],
+                    cwd=repo_dir,
+                    env={**os.environ, 'BASE_SHA': base_sha, 'GITHUB_OUTPUT': str(gh_out)},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(det.returncode, 0, det.stderr)
+                self.assertEqual(gh_out.read_text().strip(), expected, rel_path)
+            # Replace pyproject.toml with a symlink to /etc/passwd: staging must fail closed before Docker runs.
+            subprocess.run(['git', '-C', str(repo_dir), 'reset', '--hard', '-q', base_sha], check=True)
             (repo_dir / 'kindle-brief/pyproject.toml').unlink()
             (repo_dir / 'kindle-brief/pyproject.toml').symlink_to('/etc/passwd')
             subprocess.run(['git', '-C', str(repo_dir), 'add', 'kindle-brief/pyproject.toml'], check=True)
@@ -670,11 +665,10 @@ class Review(unittest.TestCase):
               patch('scripts.review_worker.ensure_base_commit'),
               patch('scripts.review_worker.run'),
               patch('scripts.review_worker.subprocess.check_output', return_value=b'app.py\0'),
-              patch('scripts.review_worker.review_diff', return_value='+ok\n'),
+              patch('scripts.review_worker.review_diff',
+                    side_effect=[ValueError(f'Check failed: {e2e_sentinel}'), '+ok\n', '+ok\n']),
               patch('scripts.review_worker.build_review_payload',
                     side_effect=lambda b, h, d, prior_reviews='': d + '\n' + prior_reviews),
-              patch('scripts.review_worker.suite_e2e_status',
-                    side_effect=[('failure', f'Suite E2E failed: {e2e_sentinel}'), ('success', ''), ('success', '')]),
               patch('scripts.review_worker.cold_review', side_effect=fake_cold),
               patch('scripts.review_worker.dispatch_verdict')):
             self.assertTrue(review_pr(repo, pr1, Path('k'), 'tok', state))

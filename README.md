@@ -55,20 +55,21 @@ Every change to `main` goes through isolated tests and an independent, cryptogra
 
 ```mermaid
 flowchart LR
-    Dev["Push / git submit"] --> E2E["GitHub Actions: Suite E2E (cached Docker)"]
-    E2E -->|pass| Review["VPS Cold Reviewer (tool-less, Ed25519 signed)"]
+    Dev["Push / git submit"] --> E2E["GitHub Actions: Suite E2E (GHCR cached Docker / docs fast-path)"]
+    Dev --> Review["VPS Cold Reviewer (parallel, tool-less, Ed25519 signed)"]
+    E2E -->|pass| Merge["Protected Merge to main"]
     Review -->|approve| Publish["GitHub Actions: review.yml (verifies sig)"]
-    Publish --> Merge["Protected Merge to main"]
+    Publish --> Merge
     Review -->|changes requested| Revise["VPS Auto-Reviser (max 2 attempts)"]
-    Revise -->|verified fix| E2E
+    Revise -->|verified fix| Dev
     Revise -->|limit / trusted file| Owner["Escalate to Owner"]
     Cron["VPS Daily Brief Cron"] -->|2x failure in health.json| Heal["VPS Brief Healer (offline replay)"]
-    Heal -->|opens PR| E2E
+    Heal -->|opens PR| Dev
 ```
 
 ### Key design choices
 
-- **No duplicate E2E**: GitHub Actions (`Suite E2E`, `.github/workflows/checks.yml`) builds a cached offline Docker image (`--network=none`) from validated regular Git blobs and runs `make check` (ruff, Playwright, Calibre, SMTP, and security tests). The VPS reviewer waits for `Suite E2E` to pass on that exact commit instead of re-running E2E locally.
+- **Fast, single E2E + parallel review**: GitHub Actions (`Suite E2E`, `.github/workflows/checks.yml`) skips Docker on plain docs-only PRs and pulls a prebuilt content-hashed image from GHCR (`ghcr.io/<repo>/checks:<hash>`) for code PRs, running `make check` inside `--network=none`. The VPS cold reviewer runs immediately in parallel (protected `main` enforces both checks).
 - **Cryptographic review boundary**: The VPS review worker (`scripts/review_worker.py`) runs tool-less with no host credentials or author context, signs the verdict with an Ed25519 key kept outside Git, and dispatches `review.yml`. Only `github-actions[bot]` on `main` verifies the signature and posts the required native GitHub approval.
 - **Bounded auto-revision & zero-idle polling**: A single combined VPS service (`scripts/review_worker.py` + `scripts/revision_worker.py`) uses conditional ETag polling (`304 Not Modified`, zero `git fetch` when no PRs are open). Blocked non-trusted PRs get up to 2 automatic tool-less revision attempts verified in offline Docker before escalating to the owner.
 - **Self-healing production feeds**: The daily VPS cron writes a structured `health.json` outside Git. On persistent failures (2+ consecutive runs), `scripts/brief_healer.py` proposes a scoped fix inside `kindle-brief/`, verifies it with offline Docker E2E and offline replay of trusted public-IP fetches, and opens a PR into the standard cold-review flow. SMTP credential errors alert the owner without editing code.
