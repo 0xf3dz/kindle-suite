@@ -799,9 +799,12 @@ def fetch_section_items(
     feed_stats: dict[str, dict[str, object]] | None = None,
 ) -> list[ArticleItem]:
     items: list[ArticleItem] = []
+    effective_diagnostics = (
+        diagnostics if diagnostics is not None else ([] if feed_stats is not None else None)
+    )
 
     for feed_cfg in section.feeds:
-        before = len(diagnostics) if diagnostics is not None else 0
+        before = len(effective_diagnostics) if effective_diagnostics is not None else 0
         feed_items = _fetch_single_feed(
             client=client,
             brief_cfg=brief_cfg,
@@ -809,12 +812,12 @@ def fetch_section_items(
             feed_cfg=feed_cfg,
             now_utc=now_utc,
             seen_urls=seen_urls,
-            diagnostics=diagnostics,
+            diagnostics=effective_diagnostics,
         )
         if feed_stats is not None:
             feed_key = f"feed:{section.id}:{feed_cfg.name}"
-            failed = diagnostics is not None and any(
-                d.get("key") == feed_key for d in diagnostics[before:]
+            failed = effective_diagnostics is not None and any(
+                d.get("key") == feed_key for d in effective_diagnostics[before:]
             )
             feed_stats[feed_key] = {
                 "section": section.id,

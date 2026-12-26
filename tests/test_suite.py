@@ -126,6 +126,60 @@ class Suite(unittest.TestCase):
                 self.assertIn(expected, result.stderr)
                 self.assertFalse((folder / state).exists())
                 self.assertFalse((folder / 'health.json').exists())
+        # Missing-state bind-mount alias (distinct paths sharing directory inode) must be rejected before mkdir/write.
+        from brief.cli import _run_build, _stat_id
+        with tempfile.TemporaryDirectory() as tmp:
+            mount_a = (Path(tmp) / 'mount_a').resolve()
+            mount_b = (Path(tmp) / 'mount_b').resolve()
+            mount_a.mkdir()
+            mount_b.mkdir()
+            shared_id = _stat_id(mount_a)
+            real_stat = _stat_id
+
+            def aliased_stat(p, *, follow=True):
+                if p is not None and Path(p).resolve() == mount_b:
+                    return shared_id
+                return real_stat(p, follow=follow)
+
+            with patch('brief.cli._stat_id', side_effect=aliased_stat):
+                for bad_health in (mount_b / 'state.json', mount_b / 'state.json' / 'health.json'):
+                    with self.assertRaisesRegex(ValueError, '--health-out conflicts'):
+                        _run_build(
+                            config_path=mount_a / 'sources.yaml', state_path=mount_a / 'state.json',
+                            output_path=mount_a / 'o.epub', ignore_state=True, save_state=False, send=False,
+                            health_out=bad_health,
+                        )
+            self.assertFalse((mount_a / 'state.json').exists())
+            self.assertFalse((mount_b / 'state.json').exists())
+
+    def test_fetch_section_items_feed_stats_without_diagnostics(self):
+        from datetime import datetime, timezone
+
+        import httpx
+        from brief.config import BriefConfig, FeedConfig, SectionConfig
+        from brief.fetch import fetch_section_items
+
+        def handler(request):
+            if request.url.path == '/fail':
+                return httpx.Response(500, text='boom')
+            return httpx.Response(200, text='<rss version="2.0"><channel><title>Quiet</title></channel></rss>')
+
+        sec = SectionConfig(
+            id='local', title='Local', mode='lead',
+            feeds=[
+                FeedConfig(name='Fail Feed', url='https://example.org/fail'),
+                FeedConfig(name='Quiet Feed', url='https://example.org/quiet'),
+            ],
+        )
+        stats = {}
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            items = fetch_section_items(
+                client, BriefConfig(), sec, datetime.now(tz=timezone.utc), set(), feed_stats=stats,
+            )
+        self.assertEqual(items, [])
+        self.assertFalse(stats['feed:local:Fail Feed']['ok'])
+        self.assertTrue(stats['feed:local:Quiet Feed']['ok'])
+        self.assertEqual(stats['feed:local:Quiet Feed']['items'], 0)
 
     def test_brief_health_report_captures_success_and_feed_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -258,7 +312,7 @@ class Suite(unittest.TestCase):
                 cwd=folder, env=env, capture_output=True, text=True, timeout=30,
             )
             self.assertNotEqual(alias_res.returncode, 0)
-            self.assertIn('aliases', alias_res.stderr)
+            self.assertIn('--health-out conflicts', alias_res.stderr)
             self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
             # Denied temp-file reservation fails before delivery/state.save, and write error preserves build error.
             from brief.cli import _run_build

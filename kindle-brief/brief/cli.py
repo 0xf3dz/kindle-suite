@@ -38,6 +38,29 @@ def _stat_id(path: Path | None, *, follow: bool = True) -> tuple[int, int] | Non
         return None
 
 
+def _ancestor_identity_tail(path: Path) -> tuple[tuple[int, int], tuple[str, ...]] | None:
+    cur = path
+    tail: list[str] = []
+    while True:
+        ident = _stat_id(cur, follow=True)
+        if ident is not None:
+            return ident, tuple(reversed(tail))
+        parent = cur.parent
+        if parent == cur:
+            return None
+        tail.append(cur.name)
+        cur = parent
+
+
+def _same_or_nested_alias(path_a: Path, path_b: Path) -> bool:
+    anc_a = _ancestor_identity_tail(path_a)
+    anc_b = _ancestor_identity_tail(path_b)
+    if anc_a is None or anc_b is None or anc_a[0] != anc_b[0]:
+        return False
+    ta, tb = anc_a[1], anc_b[1]
+    return ta[:len(tb)] == tb or tb[:len(ta)] == ta
+
+
 def _open_pinned_parent_dir(resolved_target: Path) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
     cur_fd = os.open(resolved_target.anchor or "/", os.O_RDONLY | os.O_DIRECTORY)
@@ -182,7 +205,12 @@ def _ensure_distinct_health_path(
     for other in all_protected:
         for other_var in (Path(os.path.abspath(other)), other.resolve()):
             for h_var in health_variants:
-                if h_var == other_var or other_var in h_var.parents or h_var in other_var.parents:
+                if (
+                    h_var == other_var
+                    or other_var in h_var.parents
+                    or h_var in other_var.parents
+                    or _same_or_nested_alias(h_var, other_var)
+                ):
                     raise ValueError(f"--health-out conflicts with existing target path: {other}")
     return resolved_health
 
