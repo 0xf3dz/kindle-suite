@@ -92,3 +92,74 @@ func RunOfflineE2E(ctx context.Context, dir, base, head string, timeout time.Dur
 	}
 	return nil
 }
+
+// RunOfflineCmd runs an arbitrary command inside an offline (--network=none) container
+// fed with a tar snapshot of ref + extraFiles, capping captured stdout to maxStdoutBytes.
+func RunOfflineCmd(ctx context.Context, dir, image, ref string, extraFiles map[string][]byte, cmdArgs []string, timeout time.Duration, maxStdoutBytes int) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	if maxStdoutBytes <= 0 {
+		maxStdoutBytes = 1024 * 1024
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var archive bytes.Buffer
+	if err := gitutil.SnapshotTarWithExtra(runCtx, dir, ref, &archive, extraFiles); err != nil {
+		return nil, err
+	}
+
+	var idBytes [16]byte
+	_, _ = rand.Read(idBytes[:])
+	name := "kindle-ops-off-" + hex.EncodeToString(idBytes[:])
+	defer func() {
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer rmCancel()
+		_ = exec.CommandContext(rmCtx, "docker", "rm", "-f", name).Run()
+	}()
+
+	args := []string{
+		"run", "--name", name, "--network=none",
+		"--cap-drop=ALL", "--security-opt=no-new-privileges:true", "-i",
+	}
+	for _, p := range proxyVars {
+		args = append(args, "--env="+p+"=", "--env="+strings.ToLower(p)+"=")
+	}
+	args = append(args, image)
+	args = append(args, cmdArgs...)
+
+	cmd := exec.CommandContext(runCtx, "docker", args...)
+	cmd.Stdin = &archive
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	var out bytes.Buffer
+	buf := make([]byte, 32*1024)
+	for {
+		n, rErr := stdoutPipe.Read(buf)
+		if n > 0 {
+			if out.Len()+n > maxStdoutBytes {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				return nil, errors.New("offline Docker output exceeded size limit")
+			}
+			out.Write(buf[:n])
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	if err := cmd.Wait(); err != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("offline Docker command timed out after %s", timeout)
+		}
+		return nil, fmt.Errorf("offline Docker command failed: %w", err)
+	}
+	return out.Bytes(), nil
+}
