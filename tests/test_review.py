@@ -20,9 +20,10 @@ from scripts.review_worker import (
 )
 from scripts.revision_worker import (
     agy_revision_settings,
+    collect_sandbox_changes,
     has_trusted_changes,
+    require_regular_tree,
     revise_pr,
-    validate_worktree_changes,
 )
 from scripts.submit import require_text, require_workflow_clearance, snapshot, tested_push
 
@@ -310,6 +311,7 @@ class Review(unittest.TestCase):
         state_limit = {'12': {'attempts': 2, 'last_head': 'h0', 'escalated': False}}
         with (patch('scripts.revision_worker.gh_api', return_value=[[review]]),
               patch('scripts.revision_worker.run'),
+              patch('scripts.revision_worker.require_regular_tree'),
               patch('scripts.revision_worker.subprocess.check_output',
                     side_effect=[b'app.py\0', b'1\t0\tapp.py\0']),
               patch('scripts.revision_worker.post_comment') as comment,
@@ -320,16 +322,63 @@ class Review(unittest.TestCase):
             self.assertIn('limit (2) reached', comment.call_args.args[2])
             self.assertTrue(state_limit['12']['escalated'])
 
-    def test_revision_worker_rejects_trusted_or_binary_edits(self):
-        settings = json.loads(agy_revision_settings('/tmp/work'))
+    def test_revision_worker_retries_after_failed_attempt_one_and_escalates_on_two(self):
+        repo = 'owner/project'
+        pr = {'number': 13, 'state': 'open', 'base': {'ref': 'main', 'sha': 'b'},
+              'head': {'ref': 'fix/retry', 'repo': {'full_name': repo}, 'sha': 'h1'}}
+        review = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'h1',
+                  'state': 'CHANGES_REQUESTED', 'body': 'Fix bug.'}
+        state = {}
+        with (patch('scripts.revision_worker.gh_api', return_value=[[review]]),
+              patch('scripts.revision_worker.run'),
+              patch('scripts.revision_worker.require_regular_tree'),
+              patch('scripts.revision_worker.extract_clean_tree', return_value={'app.py': b'x\n'}),
+              patch('scripts.revision_worker.run_revision_agent', side_effect=RuntimeError('boom')),
+              patch('scripts.revision_worker.subprocess.check_output',
+                    side_effect=[b'app.py\0', b'1\t0\tapp.py\0', b'app.py\0', b'1\t0\tapp.py\0']),
+              patch('scripts.revision_worker.post_comment') as comment):
+            self.assertTrue(revise_pr(repo, pr, 'tok', state, max_attempts=2))
+            self.assertEqual(state['13']['attempts'], 1)
+            self.assertEqual(state['13']['last_head'], '')
+            self.assertFalse(state['13']['escalated'])
+            self.assertTrue(revise_pr(repo, pr, 'tok', state, max_attempts=2))
+            self.assertEqual(state['13']['attempts'], 2)
+            self.assertEqual(state['13']['last_head'], 'h1')
+            self.assertTrue(state['13']['escalated'])
+            self.assertIn('@owner', comment.call_args.args[2])
+
+    def test_revision_worker_rejects_trusted_binary_git_and_symlinks(self):
+        resolved = Path('/tmp/work').resolve()
+        settings = json.loads(agy_revision_settings(resolved))
         self.assertIn('command(*)', settings['permissions']['deny'])
+        self.assertIn(f'write_file({resolved}/.git)', settings['permissions']['deny'])
+        self.assertIn('read_file(/opt/)', settings['permissions']['deny'])
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            baseline = {'app.py': b'ok\n'}
+            (Path(tmp) / 'app.py').write_bytes(b'ok\n')
             (Path(tmp) / 'scripts').mkdir()
             (Path(tmp) / 'scripts/submit.py').write_text('hacked\n')
             with self.assertRaisesRegex(ValueError, 'trusted path'):
-                validate_worktree_changes(tmp)
+                collect_sandbox_changes(tmp, baseline)
             (Path(tmp) / 'scripts/submit.py').unlink()
             (Path(tmp) / 'bin.dat').write_bytes(b'\0binary')
             with self.assertRaisesRegex(ValueError, 'binary'):
-                validate_worktree_changes(tmp)
+                collect_sandbox_changes(tmp, baseline)
+            (Path(tmp) / 'bin.dat').unlink()
+            (Path(tmp) / '.git').write_text('gitdir: /tmp/evil\n')
+            with self.assertRaisesRegex(ValueError, 'trusted path'):
+                collect_sandbox_changes(tmp, baseline)
+            (Path(tmp) / '.git').unlink()
+            (Path(tmp) / 'sym').symlink_to('/etc/hostname')
+            with self.assertRaisesRegex(ValueError, 'non-regular'):
+                collect_sandbox_changes(tmp, baseline)
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            with patch.dict(os.environ, GIT_DIR=str(Path(tmp) / '.git'), GIT_WORK_TREE=tmp):
+                def git(*args, data=''):
+                    return subprocess.check_output(['git', *args], input=data, text=True).strip()
+
+                oid = git('hash-object', '-w', '--stdin', data='/etc/passwd')
+                head = git('mktree', data=f'120000 blob {oid}\tlink\n')
+                with self.assertRaisesRegex(ValueError, 'Non-regular'):
+                    require_regular_tree(head)

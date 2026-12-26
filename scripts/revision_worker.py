@@ -25,6 +25,7 @@ TRUSTED_PATHS = (
 DEFAULT_MODEL = 'agy'
 DEFAULT_MAX_ATTEMPTS = 2
 MAX_FEEDBACK_CHARS = 4000
+SAFE_GIT_FLAGS = ('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false')
 
 
 def output(*args, **kwargs):
@@ -98,7 +99,8 @@ def save_state(state_path, state):
 
 
 def is_trusted_path(path):
-    return path.startswith('.github/workflows/') or path in TRUSTED_PATHS
+    parts = Path(path).parts
+    return ('.git' in parts or path.startswith('.github/workflows/') or path in TRUSTED_PATHS)
 
 
 def has_trusted_changes(paths_bytes):
@@ -106,6 +108,17 @@ def has_trusted_changes(paths_bytes):
         is_trusted_path(path)
         for path in paths_bytes.decode('utf-8', errors='replace').split('\0') if path
     )
+
+
+def require_regular_tree(head):
+    entries = subprocess.check_output(['git', 'ls-tree', '-rz', head])
+    for entry in entries.split(b'\0'):
+        if not entry:
+            continue
+        metadata, path = entry.split(b'\t', 1)
+        mode, _, _ = metadata.split()
+        if mode not in (b'100644', b'100755'):
+            raise ValueError(f'Non-regular entry in tree: {path.decode("utf-8", errors="replace")}')
 
 
 def latest_bot_review(pages, head):
@@ -121,6 +134,25 @@ def latest_bot_review(pages, head):
 
 def agy_revision_settings(workdir):
     root = str(Path(workdir).resolve())
+    denied_roots = (
+        '/home/', '/Users/', '/etc/', '/proc/', '/var/', '/root/',
+        '/opt/', '/srv/', '/usr/', '/bin/', '/sbin/', '/lib/',
+        '/dev/', '/sys/', '/run/', '/boot/', '/mnt/', '/media/',
+    )
+    deny = [
+        'command(*)',
+        'read_url(*)',
+        'execute_url(*)',
+        'download_url(*)',
+        'mcp(*)',
+        f'read_file({root}/.git)',
+        f'write_file({root}/.git)',
+        f'read_file({root}/.git/)',
+        f'write_file({root}/.git/)',
+    ]
+    for prefix in denied_roots:
+        deny.append(f'read_file({prefix})')
+        deny.append(f'write_file({prefix})')
     return json.dumps({
         'permissions': {
             'allow': [
@@ -128,26 +160,7 @@ def agy_revision_settings(workdir):
                 f'write_file({root}/)',
             ],
             'ask': [],
-            'deny': [
-                'command(*)',
-                'read_url(*)',
-                'execute_url(*)',
-                'download_url(*)',
-                'mcp(*)',
-                'read_file(/home/)',
-                'write_file(/home/)',
-                'read_file(/Users/)',
-                'write_file(/Users/)',
-                'read_file(/etc/)',
-                'write_file(/etc/)',
-                'read_file(/proc/)',
-                'read_file(/var/)',
-                'write_file(/var/)',
-                'read_file(/root/)',
-                'write_file(/root/)',
-                f'read_file({root}/.git/)',
-                f'write_file({root}/.git/)',
-            ],
+            'deny': deny,
         },
     })
 
@@ -169,6 +182,62 @@ def snapshot(head, archive, *paths):
                 info.size = blob.tell()
                 blob.seek(0)
                 tar.addfile(info, blob)
+
+
+def extract_clean_tree(head, dest):
+    entries = subprocess.check_output(['git', 'ls-tree', '-rz', head])
+    baseline = {}
+    root = Path(dest)
+    for entry in entries.split(b'\0'):
+        if not entry:
+            continue
+        metadata, raw_path = entry.split(b'\t', 1)
+        mode, _, oid = metadata.split()
+        rel = raw_path.decode('utf-8')
+        if mode not in (b'100644', b'100755'):
+            raise ValueError(f'Non-regular entry in tree: {rel}')
+        data = subprocess.check_output(['git', 'cat-file', 'blob', oid])
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(int(mode, 8) & 0o777)
+        baseline[rel] = data
+    return baseline
+
+
+def collect_sandbox_changes(sandbox_dir, baseline):
+    root = Path(sandbox_dir)
+    current = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root)
+        for name in list(dirnames):
+            full = Path(dirpath) / name
+            rel = str(rel_dir / name) if rel_dir != Path('.') else name
+            if name == '.git' or full.is_symlink():
+                raise ValueError(f'Revision agent created forbidden directory or symlink: {rel}')
+        for name in filenames:
+            full = Path(dirpath) / name
+            rel = str(rel_dir / name) if rel_dir != Path('.') else name
+            if full.is_symlink() or not full.is_file():
+                raise ValueError(f'Revision agent created non-regular file: {rel}')
+            current[rel] = full.read_bytes()
+    updated = {}
+    deleted = []
+    for rel, data in current.items():
+        if rel not in baseline or baseline[rel] != data:
+            if is_trusted_path(rel):
+                raise ValueError(f'Revision agent attempted to modify trusted path: {rel}')
+            if b'\0' in data:
+                raise ValueError(f'Revision agent wrote binary content: {rel}')
+            updated[rel] = data
+    for rel in baseline:
+        if rel not in current:
+            if is_trusted_path(rel):
+                raise ValueError(f'Revision agent attempted to delete trusted path: {rel}')
+            deleted.append(rel)
+    if not updated and not deleted:
+        raise ValueError('Revision agent produced no file changes.')
+    return updated, deleted
 
 
 def offline_test(image, archive, timeout=900):
@@ -238,25 +307,32 @@ def run_revision_agent(workdir, feedback, models=None):
     raise RuntimeError('All revision models failed: ' + '; '.join(errors))
 
 
-def validate_worktree_changes(workdir):
-    status = subprocess.check_output(
-        ['git', '-C', workdir, 'status', '--porcelain=v1', '-z', '-uall', '--no-renames'])
-    if not status:
-        raise ValueError('Revision agent produced no file changes.')
-    changed = []
-    for entry in status.split(b'\0'):
-        if not entry:
-            continue
-        path = entry[3:].decode('utf-8', errors='replace')
-        if is_trusted_path(path):
-            raise ValueError(f'Revision agent attempted to modify trusted path: {path}')
-        full = Path(workdir) / path
-        if full.is_symlink():
-            raise ValueError(f'Revision agent created a symlink: {path}')
-        if full.exists() and b'\0' in full.read_bytes():
-            raise ValueError(f'Revision agent wrote binary content: {path}')
-        changed.append(path)
-    return changed
+def commit_validated_changes(base, head, updated, deleted, message):
+    worktree = tempfile.mkdtemp(prefix='kindle-revise-git-')
+    try:
+        run('git', *SAFE_GIT_FLAGS, 'worktree', 'add', '--detach', '--quiet', worktree, head)
+        root = Path(worktree)
+        for rel, data in updated.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        for rel in deleted:
+            target = root / rel
+            if target.exists():
+                target.unlink()
+        touched = sorted(set(updated) | set(deleted))
+        run('git', *SAFE_GIT_FLAGS, '-C', worktree, 'add', '-A', '--', *touched)
+        run('git', *SAFE_GIT_FLAGS, '-C', worktree, 'commit', '-m', message)
+        new_head = output('git', *SAFE_GIT_FLAGS, '-C', worktree, 'rev-parse', 'HEAD')
+        final_paths = subprocess.check_output(
+            ['git', *SAFE_GIT_FLAGS, 'diff', '--no-renames', '--name-only', '-z', base, new_head])
+        if has_trusted_changes(final_paths):
+            raise ValueError('Revision commit modified trusted paths.')
+        return new_head
+    finally:
+        subprocess.run(['git', *SAFE_GIT_FLAGS, 'worktree', 'remove', '--force', worktree],
+                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        shutil.rmtree(worktree, ignore_errors=True)
 
 
 def revise_pr(repo, pr, token, state, max_attempts=DEFAULT_MAX_ATTEMPTS):
@@ -302,6 +378,16 @@ def revise_pr(repo, pr, token, state, max_attempts=DEFAULT_MAX_ATTEMPTS):
         )
         state[key] = {**entry, 'last_head': head, 'escalated': True, 'updated_at': int(time.time())}
         return True
+    try:
+        require_regular_tree(head)
+    except ValueError as exc:
+        post_comment(
+            repo, number,
+            f'@{owner} Automatic revision skipped: {exc}. Please revise manually or close the pull request.',
+            token,
+        )
+        state[key] = {**entry, 'last_head': head, 'escalated': True, 'updated_at': int(time.time())}
+        return True
     attempts = int(entry.get('attempts', 0))
     if attempts >= max_attempts:
         post_comment(
@@ -313,53 +399,46 @@ def revise_pr(repo, pr, token, state, max_attempts=DEFAULT_MAX_ATTEMPTS):
         state[key] = {**entry, 'last_head': head, 'escalated': True, 'updated_at': int(time.time())}
         return True
     next_attempt = attempts + 1
-    workdir = tempfile.mkdtemp(prefix='kindle-revise-')
+    sandbox = tempfile.mkdtemp(prefix='kindle-revise-sandbox-')
     try:
-        run('git', 'worktree', 'add', '--detach', '--quiet', workdir, head)
-        try:
-            run_revision_agent(workdir, review.get('body', ''))
-            changed = validate_worktree_changes(workdir)
-            run('git', '-C', workdir, 'add', '-A', '--', *changed)
-            run('git', '-C', workdir, 'commit', '-m',
-                f'fix: address cold review feedback (attempt {next_attempt}/{max_attempts})')
-            new_head = output('git', '-C', workdir, 'rev-parse', 'HEAD')
-            final_paths = subprocess.check_output(
-                ['git', 'diff', '--no-renames', '--name-only', '-z', base, new_head])
-            if has_trusted_changes(final_paths):
-                raise ValueError('Revision commit modified trusted paths.')
-            isolated_check(base, new_head)
-            run('git', 'push', 'origin', f'{new_head}:refs/heads/{branch}')
-            post_comment(
-                repo, number,
-                f'Automatic revision attempt {next_attempt}/{max_attempts} pushed `{new_head[:7]}` '
-                'after passing isolated E2E checks. Waiting for fresh cold review.',
-                token,
-            )
-            state[key] = {
-                'attempts': next_attempt,
-                'last_head': head,
-                'pushed_head': new_head,
-                'escalated': False,
-                'updated_at': int(time.time()),
-            }
-            return True
-        except (RuntimeError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            escalate = next_attempt >= max_attempts
-            msg = (f'Automatic revision attempt {next_attempt}/{max_attempts} failed: {str(exc)[:1000]}')
-            if escalate:
-                msg = f'@{owner} {msg}\n\nAutomatic revision limit reached. Please revise manually or close.'
-            post_comment(repo, number, msg, token)
-            state[key] = {
-                'attempts': next_attempt,
-                'last_head': head,
-                'escalated': escalate,
-                'updated_at': int(time.time()),
-            }
-            return True
+        baseline = extract_clean_tree(head, sandbox)
+        run_revision_agent(sandbox, review.get('body', ''))
+        updated, deleted = collect_sandbox_changes(sandbox, baseline)
+        new_head = commit_validated_changes(
+            base, head, updated, deleted,
+            f'fix: address cold review feedback (attempt {next_attempt}/{max_attempts})',
+        )
+        isolated_check(base, new_head)
+        run('git', 'push', 'origin', f'{new_head}:refs/heads/{branch}')
+        post_comment(
+            repo, number,
+            f'Automatic revision attempt {next_attempt}/{max_attempts} pushed `{new_head[:7]}` '
+            'after passing isolated E2E checks. Waiting for fresh cold review.',
+            token,
+        )
+        state[key] = {
+            'attempts': next_attempt,
+            'last_head': head,
+            'pushed_head': new_head,
+            'escalated': False,
+            'updated_at': int(time.time()),
+        }
+        return True
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        escalate = next_attempt >= max_attempts
+        msg = f'Automatic revision attempt {next_attempt}/{max_attempts} failed: {str(exc)[:1000]}'
+        if escalate:
+            msg = f'@{owner} {msg}\n\nAutomatic revision limit reached. Please revise manually or close.'
+        post_comment(repo, number, msg, token)
+        state[key] = {
+            'attempts': next_attempt,
+            'last_head': head if escalate else entry.get('last_head', ''),
+            'escalated': escalate,
+            'updated_at': int(time.time()),
+        }
+        return True
     finally:
-        subprocess.run(['git', 'worktree', 'remove', '--force', workdir],
-                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        shutil.rmtree(workdir, ignore_errors=True)
+        shutil.rmtree(sandbox, ignore_errors=True)
 
 
 def revise_once(repo, token, state_path, max_attempts=DEFAULT_MAX_ATTEMPTS):
