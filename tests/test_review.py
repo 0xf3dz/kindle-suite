@@ -532,3 +532,15 @@ class Review(unittest.TestCase):
             self.assertLessEqual(len(sent_text.encode('utf-8')), 110000)
             self.assertIn(big_diff, sent_text)
             self.assertNotIn('PRIOR COLD REVIEWS', sent_text)
+        # Failure paths in cold_review never leak agy -p command arguments (e.g. prior review text) into errors.
+        from scripts.review_worker import cold_review
+        sentinel = 'SENTINEL_PRIOR_REVIEW_TEXT_999'
+        small_payload = '=== UNIFIED DIFF ===\n+x\n\n=== PRIOR COLD REVIEWS ON THIS PR ===\n' + sentinel + '\n'
+        for exc in (
+            subprocess.CalledProcessError(1, ['agy', '-p', sentinel]),
+            subprocess.TimeoutExpired(['agy', '-p', sentinel], 270),
+        ):
+            with patch('scripts.review_worker.output', side_effect=exc):
+                with self.assertRaises(RuntimeError) as ctx:
+                    cold_review(small_payload, models='agy')
+                self.assertNotIn(sentinel, str(ctx.exception))

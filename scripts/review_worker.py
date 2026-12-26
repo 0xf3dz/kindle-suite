@@ -321,8 +321,12 @@ def cold_review(payload, models=None):
                              '--output-schema=' + json.dumps(schema),
                              cwd=directory, env=env, input=payload, timeout=270)
             return parse_review_json(raw)
+        except subprocess.TimeoutExpired as exc:
+            errors.append(f'{chosen_model}: timed out after {exc.timeout}s')
+        except subprocess.CalledProcessError as exc:
+            errors.append(f'{chosen_model}: exited with code {exc.returncode}')
         except Exception as exc:
-            errors.append(f'{chosen_model}: {exc}')
+            errors.append(f'{chosen_model}: {type(exc).__name__}')
     raise RuntimeError('All review models failed: ' + '; '.join(errors))
 
 
