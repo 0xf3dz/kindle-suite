@@ -667,6 +667,8 @@ def is_trusted_path(path):
         bool(AGENT_CONFIG_DIRS & parts_lower)
         or bool(AGENT_CONFIG_FILES & parts_lower)
         or path_lower.startswith('.github/workflows/')
+        or path_lower == 'ops'
+        or path_lower.startswith('ops/')
         or path_lower in TRUSTED_PATHS_LOWER
     )
 

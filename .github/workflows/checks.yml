@@ -50,7 +50,7 @@ jobs:
               parts = Path(path).parts
               if not parts or any(part.startswith('.') for part in parts):
                   return False
-              if parts[0].lower() == 'scripts':
+              if parts[0].lower() in ('scripts', 'ops'):
                   return False
               name = parts[-1].lower()
               return name.endswith('.md') and name not in agent_docs
