@@ -29,8 +29,8 @@ gh variable set COLD_REVIEW_PUBLIC_KEY < .git/cold-review.pub
 1. Start a branch with `git fetch origin && git switch -c change/topic origin/main`.
 2. Commit the change. Keep the working tree clean.
 3. Run `git submit` to validate, push the branch and open the pull request.
-4. Wait for `Suite E2E` (GitHub Actions) and `Cold review` (Hetzner VPS worker) on the pull request.
-5. If the reviewer requests changes, the Hetzner revision worker (`scripts/revision_worker.py`, via `kindle-suite-revise.timer`) automatically attempts up to 2 bounded tool-less revisions, validates and commits the resulting text edits in a detached worktree (only for non-trusted paths), and verifies them with offline Docker E2E before pushing so the cold reviewer re-evaluates the updated commit.
+4. Wait for `Suite E2E` (cached GitHub Actions Docker E2E) and `Cold review` (VPS worker) on the pull request.
+5. If the reviewer requests changes, the combined VPS PR worker (`scripts/revision_worker.py`, via `kindle-suite-pr.timer`) automatically attempts up to 2 bounded tool-less revisions, validates and commits the resulting text edits in a detached worktree (only for non-trusted paths), and verifies them with offline Docker E2E before pushing so `Suite E2E` and the cold reviewer re-evaluate the updated commit.
    If the PR touches trusted/workflow files or remains blocked after the retry limit, the worker escalates to `@0xf3dz` on the PR and stops until the owner decides whether to revise or close.
 6. Merge only after both checks pass. GitHub deletes the temporary branch.
 
@@ -38,8 +38,9 @@ On rejection, the GitHub review tags the repository owner. GitHub notification p
 If the owner requests a correction, commit the fix and run `git submit` again.
 The owner's decision does not replace the required cold approval.
 
-The Hetzner worker polls open pull requests targeting `main` via `systemd --user` (`kindle-suite-review.timer`), running `scripts/review_worker.py` from `origin/main` with isolated Python imports.
-For each unreviewed revision, it builds the Docker test image from `main` (unless cleared on the VPS), runs the offline end-to-end suite with `--network=none`, and invokes a fresh tool-less `omp` reviewer with the diff and proposed files before signing and dispatching `review.yml`.
+A single combined VPS service (`kindle-suite-pr.timer` / `kindle-suite-pr.service`) checks for open PRs targeting `main` using a conditional ETag poll (zero `git fetch` when idle).
+When open PRs exist, it fetches `origin/main` once and runs `scripts/review_worker.py` followed by `scripts/revision_worker.py` from `origin/main` with isolated Python imports.
+For each unreviewed revision, `scripts/review_worker.py` waits for GitHub Actions `Suite E2E` to complete on that exact commit (avoiding duplicate E2E runs), rejects immediately if `Suite E2E` failed, and otherwise invokes a fresh tool-less cold reviewer with the diff and proposed files before signing and dispatching `review.yml`.
 For trusted work on macOS, `make check` also tests the installed Chrome browser and pinned calibre version.
 The manual live-feed workflow remains separate.
 

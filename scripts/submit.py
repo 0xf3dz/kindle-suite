@@ -3,8 +3,6 @@
 import json
 import subprocess
 import sys
-import tarfile
-import tempfile
 
 
 def output(*args, **kwargs):
@@ -64,26 +62,6 @@ def review_diff(base, head):
         if (parents[0], commit) != (base, head):
             text_diff(parents[0], commit)
     return diff
-
-
-def snapshot(head, archive, *paths):
-    # git archive honours export-ignore and export-subst. Test the actual Git blobs.
-    entries = subprocess.check_output(['git', 'ls-tree', '-rz', head, '--', *paths])
-    with tarfile.open(fileobj=archive, mode='w') as tar:
-        for entry in entries.split(b'\0'):
-            if not entry:
-                continue
-            metadata, path = entry.split(b'\t', 1)
-            mode, _, oid = metadata.split()
-            if mode not in (b'100644', b'100755'):
-                raise SystemExit(f'Cannot test a non-regular entry: {path!r}')
-            info = tarfile.TarInfo(path.decode())
-            info.mode = int(mode, 8) & 0o777
-            with tempfile.TemporaryFile() as blob:
-                subprocess.run(['git', 'cat-file', 'blob', oid], stdout=blob, check=True)
-                info.size = blob.tell()
-                blob.seek(0)
-                tar.addfile(info, blob)
 
 
 def tested_push(base, head, branch, cleared=False):

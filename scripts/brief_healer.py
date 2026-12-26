@@ -3,6 +3,7 @@
 import base64
 import fcntl
 import ftplib
+import hashlib
 import http.client
 import ipaddress
 import io
@@ -69,7 +70,6 @@ DEFAULT_MODEL = 'agy'
 DEFAULT_MIN_STREAK = 2
 DEFAULT_COOLDOWN_SECONDS = 7 * 86400
 MAX_PAYLOAD_BYTES = 250000
-MAX_AGY_PROMPT_BYTES = 110000
 MAX_EDITS = 25
 MAX_FETCH_BYTES = 2 * 1024 * 1024
 MAX_BOM_BYTES = 5 * 1024 * 1024
@@ -1092,10 +1092,19 @@ def snapshot(head, archive, *paths, extra_files=None):
 
 
 def build_docker_image(base):
+    entries = subprocess.check_output(['git', 'ls-tree', '-rz', base, '--', *BUILD_INPUTS])
+    tag = 'kindle-suite-checks:' + hashlib.sha256(entries).hexdigest()[:12]
+    inspect = subprocess.run(
+        ['docker', 'image', 'inspect', '--format', '{{.Id}}', tag],
+        capture_output=True, text=True, check=False,
+    )
+    if inspect.returncode == 0 and inspect.stdout.strip():
+        return tag
     with tempfile.TemporaryFile() as context:
         snapshot(base, context, *BUILD_INPUTS)
         context.seek(0)
-        return output('docker', 'build', '-q', '-f', RECIPE, '-', stdin=context)
+        output('docker', 'build', '-q', '-t', tag, '-f', RECIPE, '-', stdin=context)
+    return tag
 
 
 def run_offline_docker(image, archive, cmd=None, timeout=900, stage='e2e',
@@ -1755,8 +1764,9 @@ def replay_targets_offline(image, new_head, resolved_targets, fixtures):
     return validate_replay_result(safe_json_loads(raw))
 
 
-def verify_healed_commit(base, new_head, targeted_keys, replacements=(), feed_url_updates=()):
-    image = build_docker_image(base)
+def verify_healed_commit(base, new_head, targeted_keys, replacements=(), feed_url_updates=(), *,
+                         image=None, image_loader=None):
+    image = image or (image_loader(base) if image_loader else build_docker_image(base))
     base_cfg = extract_config_offline(image, base)
     trusted_new_cfg = extract_config_offline(image, base, sources_ref=new_head)
     candidate_new_cfg = extract_config_offline(image, new_head)
@@ -2167,6 +2177,23 @@ def run_agent_command(args, cwd, env, timeout, stdin_text=None):
     return result.stdout
 
 
+def parse_agy_stream_json(raw):
+    for line in reversed(raw.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get('event') == 'result' and isinstance(obj.get('result'), dict):
+            res = obj['result']
+            if res.get('status') != 'SUCCESS':
+                raise RuntimeError(sanitize_text(str(res.get('error', 'agy healer failed')), 300))
+            return parse_healer_json(json.dumps(res))
+    return parse_healer_json(raw)
+
+
 def run_healer_agent(context, models=None):
     prompt = (
         'You are a bounded, tool-less self-healing agent for Kindle Brief. One or more feeds, '
@@ -2198,21 +2225,23 @@ def run_healer_agent(context, models=None):
             with tempfile.TemporaryDirectory(prefix='kindle-heal-empty-') as empty_dir:
                 if chosen == 'agy' or chosen.startswith('agy:'):
                     model = chosen.split(':', 1)[1].strip() if ':' in chosen else ''
-                    text = prompt + '\n\n' + context
-                    if len(text.encode('utf-8')) > MAX_AGY_PROMPT_BYTES:
-                        raise RuntimeError('Healer payload exceeds agy command-line limit.')
-                    args = ['agy', '-p', text, '--no-server', '--disable-slash-commands',
+                    stdin_msg = json.dumps({
+                        'event': 'user',
+                        'message': {'content': prompt + '\n\n' + context},
+                    }) + '\n'
+                    args = ['agy', '--no-server', '--disable-slash-commands',
                             '--settings', AGY_DENY_SETTINGS, '--print-timeout', '240s',
-                            '--output-format', 'json', '--json-schema', json.dumps(HEALER_SCHEMA)]
+                            '--input-format', 'stream-json', '--output-format', 'stream-json',
+                            '--json-schema', json.dumps(HEALER_SCHEMA), '-p', '']
                     if model:
                         args.extend(['--model', model])
-                    raw = run_agent_command(args, cwd=empty_dir, env=env, timeout=270)
-                else:
-                    args = ['omp', '-p', '--no-session', '--no-tools', '--no-skills', '--no-rules',
-                            '--no-context-files', '--no-extensions', f'--model={chosen}',
-                            '--max-time=240', '--system-prompt=' + prompt,
-                            '--output-schema=' + json.dumps(HEALER_SCHEMA)]
-                    raw = run_agent_command(args, cwd=empty_dir, env=env, timeout=270, stdin_text=context)
+                    raw = run_agent_command(args, cwd=empty_dir, env=env, timeout=270, stdin_text=stdin_msg)
+                    return parse_agy_stream_json(raw)
+                args = ['omp', '-p', '--no-session', '--no-tools', '--no-skills', '--no-rules',
+                        '--no-context-files', '--no-extensions', f'--model={chosen}',
+                        '--max-time=240', '--system-prompt=' + prompt,
+                        '--output-schema=' + json.dumps(HEALER_SCHEMA)]
+                raw = run_agent_command(args, cwd=empty_dir, env=env, timeout=270, stdin_text=context)
             return parse_healer_json(raw)
         except Exception as exc:
             errors.append(f'{chosen}: {format_exception(exc)}')
@@ -2591,11 +2620,18 @@ def heal_from_health(repo, health, token, state, *,
         state.pop('deferred_failures', None)
         base = fetch_origin_main()
         baseline = load_tree_blobs(base)
+        image_cache = {}
+
+        def get_image(ref):
+            if ref not in image_cache:
+                image_cache[ref] = build_docker_image(ref)
+            return image_cache[ref]
+
         decoded_sources = None
         if ('kindle-brief/sources.yaml' in baseline
                 and sanitize_sources_yaml_bytes(baseline['kindle-brief/sources.yaml']) is None):
             try:
-                decoded_sources = decode_sources_yaml_offline(build_docker_image(base), base)
+                decoded_sources = decode_sources_yaml_offline(get_image(base), base)
             except (RuntimeError, ValueError):
                 decoded_sources = None
         context = build_healer_context(baseline, code_failures, decoded_sources=decoded_sources)
@@ -2634,7 +2670,7 @@ def heal_from_health(repo, health, token, state, *,
                 replacements=plan['replacements'],
                 sources_updates=plan_sources_updates,
                 yaml_updater=lambda raw_yaml, umap, ref=base: update_feed_urls_offline(
-                    build_docker_image(ref), ref, raw_yaml, umap
+                    get_image(ref), ref, raw_yaml, umap
                 ),
             )
             touched_paths = set(updated) | set(deleted)
@@ -2645,6 +2681,7 @@ def heal_from_health(repo, health, token, state, *,
                 targeted_keys,
                 replacements=plan['replacements'],
                 feed_url_updates=plan_url_updates,
+                image_loader=get_image,
             )
             latest_base = fetch_origin_main()
             if latest_base == base:
