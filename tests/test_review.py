@@ -538,7 +538,13 @@ class Review(unittest.TestCase):
         self.assertNotIn(e2e_sentinel, captured_payloads[0])
         self.assertNotIn(e2e_sentinel, captured_payloads[1])
         self.assertIn(model_finding, captured_payloads[1])
-        self.assertEqual(prior_model_findings(state, 999), '')
+        self.assertEqual(prior_model_findings(state, repo, 999), '')
+        self.assertEqual(prior_model_findings(state, 'owner/other-repo', 21), '')
+        self.assertEqual(
+            prior_model_findings({'21:b:legacy': {'source': 'model', 'decision': 'REQUEST_CHANGES', 'reason': 'x'}},
+                                 repo, 21),
+            '',
+        )
         # Budget enforcement: prior reviews never exceed MAX_PAYLOAD_BYTES and agy drops history before rejecting diff.
         near_cap_diff = 'd' * (MAX_PAYLOAD_BYTES - 50)
         with patch('scripts.review_worker.subprocess.check_output', return_value=b''):

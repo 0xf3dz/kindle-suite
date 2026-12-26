@@ -139,13 +139,13 @@ def needs_workflow_clearance(paths):
     )
 
 
-def prior_model_findings(state, number, *, limit=3, max_chars=4000):
+def prior_model_findings(state, repo, number, *, limit=3, max_chars=4000):
     prefix = f'{number}:'
     entries = []
     for key, info in (state or {}).items():
         if not key.startswith(prefix) or not isinstance(info, dict):
             continue
-        if info.get('source') != 'model' or info.get('decision') != 'REQUEST_CHANGES':
+        if info.get('repo') != repo or info.get('source') != 'model' or info.get('decision') != 'REQUEST_CHANGES':
             continue
         reason = (info.get('reason') or '').strip()
         if not reason:
@@ -376,7 +376,7 @@ def review_pr(repo, pr, key, token, state):
         return False
     try:
         diff = review_diff(base, head)
-        payload = build_review_payload(base, head, diff, prior_reviews=prior_model_findings(state, number))
+        payload = build_review_payload(base, head, diff, prior_reviews=prior_model_findings(state, repo, number))
     except ValueError as exc:
         verdict = {'decision': 'REQUEST_CHANGES', 'reason': str(exc)[:3000]}
         dispatch_verdict(repo, number, base, head, verdict, key, token)
@@ -392,6 +392,7 @@ def review_pr(repo, pr, key, token, state):
     verdict = cold_review(payload)
     dispatch_verdict(repo, number, base, head, verdict, key, token)
     state[state_key] = {
+        'repo': repo,
         'decision': verdict['decision'],
         'source': 'model',
         'reason': verdict['reason'][:1200],
