@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import secrets
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,6 +47,15 @@ def _open_pinned_parent_dir(resolved_target: Path) -> int:
         os.close(cur_fd)
         raise
     return cur_fd
+
+
+def _assert_regular_or_missing_leaf(dir_fd: int, leaf_name: str, original: Path) -> None:
+    try:
+        st = os.lstat(leaf_name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"--health-out must be a regular file or missing path: {original}")
 
 
 def _write_health_report_fd(dir_fd: int | None, leaf_name: str, report: dict) -> None:
@@ -132,6 +142,12 @@ def _run_build(
     )
     health_dir_fd = _open_pinned_parent_dir(write_health) if write_health is not None else None
     health_leaf = write_health.name if write_health is not None else ""
+    if health_dir_fd is not None and health_out is not None:
+        try:
+            _assert_regular_or_missing_leaf(health_dir_fd, health_leaf, health_out)
+        except BaseException:
+            os.close(health_dir_fd)
+            raise
     now_utc = datetime.now(tz=timezone.utc)
     diagnostics: list[dict[str, object]] = []
     feed_stats: dict[str, dict[str, object]] = {}

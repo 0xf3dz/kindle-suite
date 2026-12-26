@@ -234,6 +234,22 @@ class Suite(unittest.TestCase):
                 os.close(rep_fd)
             self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
             self.assertEqual(json.loads((folder / 'reports.orig' / 'state.json').read_text()), {'ok': True})
+            # Existing directory or FIFO --health-out is rejected before build/delivery, preserving target and state.
+            import stat
+            existing_dir = folder / 'existing_dir'
+            existing_dir.mkdir()
+            fifo_path = folder / 'health.fifo'
+            os.mkfifo(fifo_path)
+            for non_reg in (existing_dir, fifo_path):
+                res = subprocess.run(
+                    ['kindle-brief', 'run', '--state', str(state_file), '--health-out', str(non_reg)],
+                    cwd=folder, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn('regular file', res.stderr)
+            self.assertTrue(existing_dir.is_dir())
+            self.assertTrue(stat.S_ISFIFO(os.lstat(fifo_path).st_mode))
+            self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
 
     def test_brief_to_mail_and_kindle(self):
         asyncio.run(self.with_inbox())
