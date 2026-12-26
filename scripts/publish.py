@@ -49,7 +49,7 @@ def publish(number, result, pages):
                 raise SystemExit('Conflicting or dismissed verdict. Submit a new revision.')
             review = previous
     if review is None:
-        body = f"<!-- {marker} -->\nCold review of `{head}` after local end-to-end tests.\n\n"
+        body = f"<!-- {marker} -->\nCold review of `{head}` after isolated end-to-end tests.\n\n"
         if not approve:
             owner = result['repo'].split('/')[0]
             body += (f"@{owner} The merge is blocked. Please decide whether the agent should "

@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.publish import publish, validate, verify
+from scripts.review_worker import build_review_payload, cold_review, has_existing_verdict, review_pr
 from scripts.submit import require_text, require_workflow_clearance, snapshot, tested_push
 
 
@@ -53,7 +54,8 @@ class Review(unittest.TestCase):
             self.assertNotIn('@owner', saved['body'])
 
     def test_workflow_push_needs_current_clearance(self):
-        for name in ('.github/workflows/new.yml', 'scripts/checks.Dockerfile', 'scripts/submit.py', 'scripts/publish.py',
+        for name in ('.github/workflows/new.yml', 'scripts/checks.Dockerfile', 'scripts/submit.py',
+                     'scripts/publish.py', 'scripts/review_worker.py',
                      'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock'):
             paths = f'app.py\0{name}\0'.encode()
             for previous in ('', 'old'):
@@ -161,3 +163,61 @@ class Review(unittest.TestCase):
         for field in ('head', 'base', 'repo', 'decision'):
             with self.subTest(field=field), self.assertRaises(SystemExit):
                 validate({**receipt, field: 'other'}, repo, pr)
+
+    def test_worker_skips_fork_and_existing_verdicts(self):
+        repo = 'owner/project'
+        fork_pr = {'number': 4, 'state': 'open', 'base': {'ref': 'main', 'sha': 'b'},
+                   'head': {'repo': {'full_name': 'other/project'}, 'sha': 'h'}}
+        self.assertFalse(review_pr(repo, fork_pr, Path('key'), 'tok', {}))
+        self.assertTrue(has_existing_verdict(
+            [[{'user': {'login': 'github-actions[bot]'}, 'commit_id': 'h', 'state': 'APPROVED'}]], 'h'))
+        self.assertFalse(has_existing_verdict(
+            [[{'user': {'login': 'github-actions[bot]'}, 'commit_id': 'old', 'state': 'APPROVED'}]], 'h'))
+
+    def test_worker_dispatches_rejection_when_isolated_tests_fail(self):
+        repo = 'owner/project'
+        pr = {'number': 7, 'state': 'open', 'base': {'ref': 'main', 'sha': 'b'},
+              'head': {'repo': {'full_name': repo}, 'sha': 'h'}}
+        state = {}
+        clearance = subprocess.CompletedProcess([], 1, stdout='', stderr='')
+        with (patch('scripts.review_worker.gh_api', return_value=[[]]),
+              patch('scripts.review_worker.run'),
+              patch('scripts.review_worker.subprocess.run', return_value=clearance),
+              patch('scripts.review_worker.review_diff', return_value='diff --git a/a b/a'),
+              patch('scripts.review_worker.build_review_payload', return_value='payload'),
+              patch('scripts.review_worker.isolated_check', side_effect=RuntimeError('E2E failed')),
+              patch('scripts.review_worker.cold_review') as cold,
+              patch('scripts.review_worker.dispatch_verdict') as dispatch):
+            self.assertTrue(review_pr(repo, pr, Path('key'), 'tok', state))
+            cold.assert_not_called()
+            dispatch.assert_called_once()
+            verdict = dispatch.call_args.args[4]
+            self.assertEqual(verdict['decision'], 'REQUEST_CHANGES')
+            self.assertIn('E2E failed', verdict['reason'])
+            self.assertIn('7:b:h', state)
+
+    def test_worker_payload_includes_proposed_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            with patch.dict(os.environ, GIT_DIR=str(Path(tmp) / '.git'), GIT_WORK_TREE=tmp):
+                def git(*args, data=''):
+                    return subprocess.check_output(['git', *args], input=data, text=True).strip()
+
+                base = git('mktree')
+                oid = git('hash-object', '-w', '--stdin', data='print("hello")\n')
+                head = git('mktree', data=f'100644 blob {oid}\thello.py\n')
+                payload = build_review_payload(base, head, 'DIFF')
+                self.assertIn('=== UNIFIED DIFF ===', payload)
+                self.assertIn('=== PROPOSED FILE: hello.py ===', payload)
+                self.assertIn('print("hello")', payload)
+
+    def test_cold_review_falls_back_to_secondary_model(self):
+        good = json.dumps({'status': 'SUCCESS',
+                           'structured_output': {'decision': 'APPROVE', 'reason': 'Checked diff and tests.'}})
+        with patch('scripts.review_worker.output',
+                   side_effect=[subprocess.CalledProcessError(1, 'omp'), good]) as mock_out:
+            result = cold_review('DIFF', models='primary/model,agy')
+            self.assertEqual(result['decision'], 'APPROVE')
+            self.assertEqual(mock_out.call_count, 2)
+            self.assertIn('--model=primary/model', mock_out.call_args_list[0].args)
+            self.assertEqual(mock_out.call_args_list[1].args[0], 'agy')
