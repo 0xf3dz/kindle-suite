@@ -28,6 +28,16 @@ def _default_output_path(tz_name: str, out_dir: Path, now_utc: datetime) -> Path
     return out_dir / f"Daily-Brief-{iso_date}.epub"
 
 
+def _stat_id(path: Path | None, *, follow: bool = True) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        st = os.stat(path) if follow else os.lstat(path)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
 def _open_pinned_parent_dir(resolved_target: Path) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
     cur_fd = os.open(resolved_target.anchor or "/", os.O_RDONLY | os.O_DIRECTORY)
@@ -49,27 +59,80 @@ def _open_pinned_parent_dir(resolved_target: Path) -> int:
     return cur_fd
 
 
-def _assert_regular_or_missing_leaf(dir_fd: int, leaf_name: str, original: Path) -> None:
+def _assert_regular_or_missing_leaf(
+    dir_fd: int,
+    leaf_name: str,
+    original: Path,
+    protected_ids: set[tuple[int, int]] | None = None,
+) -> None:
     try:
         st = os.lstat(leaf_name, dir_fd=dir_fd)
     except FileNotFoundError:
         return
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"--health-out must be a regular file or missing path: {original}")
+    if protected_ids and (st.st_dev, st.st_ino) in protected_ids:
+        raise ValueError(f"--health-out aliases a protected target path: {original}")
 
 
-def _write_health_report_fd(dir_fd: int | None, leaf_name: str, report: dict) -> None:
-    if dir_fd is None:
-        return
+def _collect_protected_ids(
+    protected_paths: list[Path | None], *, reserve_default_out: bool = False
+) -> set[tuple[int, int]]:
+    ids: set[tuple[int, int]] = set()
+    extras: list[Path] = []
+    if reserve_default_out:
+        out_res = Path("out").resolve()
+        if out_res.is_dir():
+            extras.extend(out_res.glob("*.epub"))
+    for path in [p for p in protected_paths if p is not None] + extras:
+        for follow in (False, True):
+            ident = _stat_id(path, follow=follow)
+            if ident is not None:
+                ids.add(ident)
+    return ids
+
+
+def _reserve_health_temp(dir_fd: int) -> tuple[int, str]:
     tmp_name = f".health-{os.getpid()}-{secrets.token_hex(8)}.tmp"
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     tmp_fd = os.open(tmp_name, open_flags, 0o600, dir_fd=dir_fd)
+    return tmp_fd, tmp_name
+
+
+def _write_health_report_fd(
+    dir_fd: int | None,
+    leaf_name: str,
+    report: dict,
+    *,
+    reserved: tuple[int, str] | None = None,
+    protected_ids: set[tuple[int, int]] | None = None,
+) -> None:
+    if dir_fd is None:
+        return
+    if reserved is not None:
+        tmp_fd, tmp_name = reserved
+    else:
+        tmp_fd, tmp_name = _reserve_health_temp(dir_fd)
+    fd_open = True
     try:
+        if protected_ids:
+            try:
+                st = os.lstat(leaf_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                st = None
+            if st is not None and stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) in protected_ids:
+                raise ValueError(f"--health-out aliases a protected target path: {leaf_name}")
         with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+            fd_open = False
             json.dump(report, handle, indent=2, sort_keys=True)
             handle.write("\n")
         os.replace(tmp_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
+        if fd_open:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name, dir_fd=dir_fd)
         except OSError:
@@ -135,19 +198,30 @@ def _run_build(
     health_out: Path | None = None,
     env_path: Path | None = None,
 ) -> int:
+    protected_base = [config_path, state_path, env_path, output_path]
     write_health = _ensure_distinct_health_path(
         health_out,
-        [config_path, state_path, env_path, output_path],
+        protected_base,
         reserve_default_out=output_path is None,
     )
     health_dir_fd = _open_pinned_parent_dir(write_health) if write_health is not None else None
     health_leaf = write_health.name if write_health is not None else ""
+    reserved_tmp: tuple[int, str] | None = None
     if health_dir_fd is not None and health_out is not None:
         try:
-            _assert_regular_or_missing_leaf(health_dir_fd, health_leaf, health_out)
+            if output_path is None:
+                out_id = _stat_id(Path("out"), follow=True)
+                dir_st = os.fstat(health_dir_fd)
+                if out_id is not None and (dir_st.st_dev, dir_st.st_ino) == out_id:
+                    raise ValueError(f"--health-out must not write inside default output directory: {health_out}")
+            protected_ids = _collect_protected_ids(protected_base, reserve_default_out=output_path is None)
+            _assert_regular_or_missing_leaf(health_dir_fd, health_leaf, health_out, protected_ids)
+            reserved_tmp = _reserve_health_temp(health_dir_fd)
         except BaseException:
             os.close(health_dir_fd)
             raise
+    target_path: Path | None = output_path
+    had_error = False
     now_utc = datetime.now(tz=timezone.utc)
     diagnostics: list[dict[str, object]] = []
     feed_stats: dict[str, dict[str, object]] = {}
@@ -271,14 +345,41 @@ def _run_build(
         if isinstance(code, int):
             fatal["status_code"] = code
         report["fatal_error"] = fatal
+        had_error = True
+        raise
+    except BaseException:
+        had_error = True
         raise
     finally:
         try:
             if write_health is not None and health_dir_fd is not None:
                 report["feeds"] = feed_stats
                 report["failures"] = _dedupe_failures(diagnostics)
-                _write_health_report_fd(health_dir_fd, health_leaf, report)
+                final_ids = _collect_protected_ids(
+                    [*protected_base, target_path], reserve_default_out=output_path is None
+                )
+                try:
+                    _write_health_report_fd(
+                        health_dir_fd, health_leaf, report,
+                        reserved=reserved_tmp, protected_ids=final_ids,
+                    )
+                    reserved_tmp = None
+                except Exception as write_exc:
+                    reserved_tmp = None
+                    if had_error:
+                        print(f"Warning: failed to write health report: {type(write_exc).__name__}", file=sys.stderr)
+                    else:
+                        raise
         finally:
+            if reserved_tmp is not None and health_dir_fd is not None:
+                try:
+                    os.close(reserved_tmp[0])
+                except OSError:
+                    pass
+                try:
+                    os.unlink(reserved_tmp[1], dir_fd=health_dir_fd)
+                except OSError:
+                    pass
             if health_dir_fd is not None:
                 os.close(health_dir_fd)
 

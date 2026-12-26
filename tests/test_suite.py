@@ -250,6 +250,36 @@ class Suite(unittest.TestCase):
             self.assertTrue(existing_dir.is_dir())
             self.assertTrue(stat.S_ISFIFO(os.lstat(fifo_path).st_mode))
             self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
+            # Filesystem alias (hardlink / case-insensitive / bind-mount) of state.json is rejected without clobbering.
+            alias_path = folder / 'STATE_ALIAS.json'
+            os.link(state_file, alias_path)
+            alias_res = subprocess.run(
+                ['kindle-brief', 'build', '--dry-run', '--state', str(state_file), '--health-out', str(alias_path)],
+                cwd=folder, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(alias_res.returncode, 0)
+            self.assertIn('aliases', alias_res.stderr)
+            self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
+            # Denied temp-file reservation fails before delivery/state.save, and write error preserves build error.
+            from brief.cli import _run_build
+            with (patch('brief.cli._reserve_health_temp', side_effect=PermissionError('read-only')),
+                  patch('brief.cli.send_epub_to_kindle') as mock_send,
+                  patch('brief.cli.StateStore.save') as mock_save):
+                with self.assertRaises(PermissionError):
+                    _run_build(
+                        config_path=folder / 'sources.yaml', state_path=state_file, output_path=folder / 'o.epub',
+                        ignore_state=False, save_state=True, send=True, health_out=folder / 'ro-health.json',
+                    )
+                mock_send.assert_not_called()
+                mock_save.assert_not_called()
+            with (patch('brief.cli.load_config', side_effect=RuntimeError('orig-build-boom')),
+                  patch('brief.cli.os.replace', side_effect=OSError('disk-full'))):
+                with self.assertRaisesRegex(RuntimeError, 'orig-build-boom'):
+                    _run_build(
+                        config_path=folder / 'sources.yaml', state_path=state_file, output_path=folder / 'o.epub',
+                        ignore_state=True, save_state=False, send=False, health_out=folder / 'err-health.json',
+                    )
+            self.assertEqual(list(folder.glob('.health-*.tmp')), [])
 
     def test_brief_to_mail_and_kindle(self):
         asyncio.run(self.with_inbox())
