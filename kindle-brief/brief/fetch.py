@@ -760,7 +760,7 @@ def _extract_web_article(
             favor_recall=True,
         )
         if not extracted or not extracted.strip():
-            label = source or extract_domain(url)
+            label = source or _safe_url_host(url) or "unknown"
             key = f"extract:{section}:{label}" if section else f"extract:{label}"
             _record_diagnostic(
                 diagnostics,
@@ -775,7 +775,7 @@ def _extract_web_article(
         return extracted, placeholders
     except Exception as exc:
         print(f"Warning: article extraction failed for {_safe_url_host(url)}: {type(exc).__name__}", file=sys.stderr)
-        label = source or extract_domain(url)
+        label = source or _safe_url_host(url) or "unknown"
         key = f"extract:{section}:{label}" if section else f"extract:{label}"
         _record_diagnostic(
             diagnostics,

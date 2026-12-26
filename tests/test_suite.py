@@ -78,6 +78,32 @@ class Suite(unittest.TestCase):
             self.assertTrue(section.feeds)
             self.assertGreater(section.max_items, 0)
 
+    def test_unnamed_feed_extraction_report_omits_article_credentials(self):
+        import httpx
+
+        from brief.cli import _write_health_report
+        from brief.fetch import _extract_web_article
+
+        url = 'https://privateuser:privatepass@example.org/article'
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, text='<p>Article</p>'))
+        with tempfile.TemporaryDirectory() as tmp, httpx.Client(transport=transport) as client:
+            health_path = Path(tmp) / 'health.json'
+            for error, expected in [(None, 'EmptyExtractionError'), (ValueError(url), 'ValueError')]:
+                with self.subTest(error_class=expected):
+                    diagnostics = []
+                    with patch('brief.fetch.trafilatura.extract', return_value=None, side_effect=error):
+                        _extract_web_article(
+                            client, url, source='', section='local', diagnostics=diagnostics,
+                        )
+                    _write_health_report(health_path, {'failures': diagnostics})
+                    raw_health = health_path.read_text()
+                    self.assertNotIn('privateuser', raw_health)
+                    self.assertNotIn('privatepass', raw_health)
+                    failure, = json.loads(raw_health)['failures']
+                    self.assertEqual(failure['error_class'], expected)
+                    self.assertEqual(failure['source'], 'example.org')
+                    self.assertEqual(failure['key'], 'extract:local:example.org')
+
     def test_brief_health_report_captures_success_and_feed_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
