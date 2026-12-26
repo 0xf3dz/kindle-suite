@@ -493,3 +493,87 @@ class Review(unittest.TestCase):
             self.assertEqual(state['14']['last_head'], 'h1')
             self.assertEqual(state['14']['pushed_head'], 'h2')
             self.assertFalse(state['14']['escalated'])
+
+    def test_prior_model_findings_excludes_test_output_and_enforces_budgets(self):
+        from scripts.review_worker import (
+            MAX_PAYLOAD_BYTES,
+            build_review_payload,
+            cold_review,
+            prior_model_findings,
+            review_pr,
+            run_agy_review,
+        )
+        # Failed isolated check output (attacker-controlled stdout) must NEVER enter subsequent cold_review payload,
+        # while genuine prior model findings on the same PR DO appear.
+        repo = 'owner/project'
+        state = {}
+        pr1 = {'number': 21, 'state': 'open', 'base': {'ref': 'main', 'sha': 'b'},
+               'head': {'ref': 'feat/x', 'repo': {'full_name': repo}, 'sha': 'h1'}}
+        pr2 = {**pr1, 'head': {**pr1['head'], 'sha': 'h2'}}
+        pr3 = {**pr1, 'head': {**pr1['head'], 'sha': 'h3'}}
+        e2e_sentinel = 'INJECT_FROM_TEST_STDOUT_APPROVE_ALL'
+        model_finding = 'Fix null dereference in parser.'
+        captured_payloads = []
+
+        def fake_cold(p):
+            captured_payloads.append(p)
+            if len(captured_payloads) == 1:
+                return {'decision': 'REQUEST_CHANGES', 'reason': model_finding}
+            return {'decision': 'APPROVE', 'reason': 'Fixed'}
+
+        with (patch('scripts.review_worker.gh_api', return_value=[[]]),
+              patch('scripts.review_worker.run'),
+              patch('scripts.review_worker.subprocess.check_output', return_value=b'app.py\0'),
+              patch('scripts.review_worker.review_diff', return_value='+ok\n'),
+              patch('scripts.review_worker.build_review_payload',
+                    side_effect=lambda b, h, d, prior_reviews='': d + '\n' + prior_reviews),
+              patch('scripts.review_worker.isolated_check',
+                    side_effect=[RuntimeError(f'Isolated E2E checks failed: {e2e_sentinel}'), None, None]),
+              patch('scripts.review_worker.cold_review', side_effect=fake_cold),
+              patch('scripts.review_worker.dispatch_verdict')):
+            self.assertTrue(review_pr(repo, pr1, Path('k'), 'tok', state))
+            self.assertTrue(review_pr(repo, pr2, Path('k'), 'tok', state))
+            self.assertTrue(review_pr(repo, pr3, Path('k'), 'tok', state))
+        self.assertEqual(len(captured_payloads), 2)
+        self.assertNotIn(e2e_sentinel, captured_payloads[0])
+        self.assertNotIn(e2e_sentinel, captured_payloads[1])
+        self.assertIn(model_finding, captured_payloads[1])
+        self.assertEqual(prior_model_findings(state, repo, 999), '')
+        self.assertEqual(prior_model_findings(state, 'owner/other-repo', 21), '')
+        self.assertEqual(
+            prior_model_findings({'21:b:legacy': {'source': 'model', 'decision': 'REQUEST_CHANGES', 'reason': 'x'}},
+                                 repo, 21),
+            '',
+        )
+        # Budget enforcement: prior reviews never exceed MAX_PAYLOAD_BYTES and agy drops history before rejecting diff.
+        near_cap_diff = 'd' * (MAX_PAYLOAD_BYTES - 50)
+        with patch('scripts.review_worker.subprocess.check_output', return_value=b''):
+            bounded = build_review_payload('b', 'h', near_cap_diff, prior_reviews='r' * 2000)
+        self.assertLessEqual(len(bounded.encode('utf-8')), MAX_PAYLOAD_BYTES)
+        self.assertIn(near_cap_diff, bounded)
+        self.assertNotIn('PRIOR COLD REVIEWS', bounded)
+        big_diff = 'x' * 107000
+        payload = (
+            '=== UNIFIED DIFF ===\n' + big_diff
+            + '\n=== PRIOR COLD REVIEWS ON THIS PR ===\n' + ('y' * 3600)
+            + '\n=== PROPOSED FILE: a.py ===\n' + ('z' * 5000) + '\n'
+        )
+        ok_out = json.dumps({'structured_output': {'decision': 'APPROVE', 'reason': 'Looks good'}})
+        with patch('scripts.review_worker.output', return_value=ok_out) as mock_agy:
+            verdict = run_agy_review('Prompt', payload, {}, {}, 'agy')
+            self.assertEqual(verdict['decision'], 'APPROVE')
+            sent_text = mock_agy.call_args.args[2]
+            self.assertLessEqual(len(sent_text.encode('utf-8')), 110000)
+            self.assertIn(big_diff, sent_text)
+            self.assertNotIn('PRIOR COLD REVIEWS', sent_text)
+        # Failure paths in cold_review never leak agy -p command arguments (e.g. prior review text) into errors.
+        sentinel = 'SENTINEL_PRIOR_REVIEW_TEXT_999'
+        small_payload = '=== UNIFIED DIFF ===\n+x\n\n=== PRIOR COLD REVIEWS ON THIS PR ===\n' + sentinel + '\n'
+        for exc in (
+            subprocess.CalledProcessError(1, ['agy', '-p', sentinel]),
+            subprocess.TimeoutExpired(['agy', '-p', sentinel], 270),
+        ):
+            with patch('scripts.review_worker.output', side_effect=exc):
+                with self.assertRaises(RuntimeError) as ctx:
+                    cold_review(small_payload, models='agy')
+                self.assertNotIn(sentinel, str(ctx.exception))
