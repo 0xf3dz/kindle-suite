@@ -21,6 +21,7 @@ TRUSTED_PATHS = (
     'scripts/publish.py',
     'scripts/review_worker.py',
     'scripts/revision_worker.py',
+    'scripts/brief_healer.py',
 )
 AGENT_CONFIG_DIRS = frozenset({'.git', '.gemini', '.claude', '.codex', '.agents', '.cursor', '.omp'})
 AGENT_CONFIG_FILES = frozenset({'agents.md', 'claude.md', 'gemini.md'})

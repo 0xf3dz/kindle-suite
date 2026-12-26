@@ -61,7 +61,7 @@ gh run watch RUN_ID --exit-status
 
 The owner must inspect changes to these files before clearance:
 - `.github/workflows/`
-- `scripts/submit.py`, `scripts/publish.py`, `scripts/review_worker.py` and `scripts/revision_worker.py`
+- `scripts/submit.py`, `scripts/publish.py`, `scripts/review_worker.py`, `scripts/revision_worker.py` and `scripts/brief_healer.py`
 - `scripts/checks.Dockerfile`
 - `kindle-brief/pyproject.toml` and `kindle-brief/uv.lock`
 Only the owner may grant clearance with `git config --local suite.workflowClearance "$(git rev-parse HEAD)"`.
@@ -90,7 +90,8 @@ The brief uses publisher text without AI summaries. A feed can provide only a he
 The `run` command records article URLs after the mail server accepts the message. The `build` command also records URLs unless you specify `--dry-run`.
 Use `uv run --locked kindle-brief send out/FILE.epub` to send an existing issue without a new build.
 
-For daily delivery, schedule `run` from the `kindle-brief/` directory on one host. Keep `.env` and `state.json` on that host.
+For daily delivery, schedule `run` from `kindle-brief/` on the VPS with `--env-file`, `--state`, and `--health-out` stored outside Git (for example in `~/.config/kindle-brief/`).
+The VPS healer worker (`scripts/brief_healer.py`, via `kindle-suite-heal.timer`) monitors `health.json` with zero LLM usage on healthy runs; when a feed, weather/surf source, or build step fails persistently, it proposes a tool-less fix inside `kindle-brief/`, verifies offline Docker E2E and offline replay (`--network=none`) of trusted public-IP fetches, and opens a pull request into the normal cold-review CI pipeline (SMTP delivery errors alert the owner with allowlisted error classes only, without editing code).
 The manual GitHub Actions check tests a build without email or publication of the EPUB.
 
 ## EPUB to AZW3
