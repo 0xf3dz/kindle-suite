@@ -118,14 +118,3 @@ sections:
         max_age_hours: 72
         max_items: 1
         stop_before_heading: "AI Reddit Recap"
-
-  - id: "long-reads"
-    title: "Long Reads"
-    mode: "full_web"
-    max_items: 2
-    max_words_per_item: 2000
-    feeds:
-      - name: "Rest of World"
-        url: "https://restofworld.org/feed/latest/"
-        max_age_hours: 72
-        max_items: 2
