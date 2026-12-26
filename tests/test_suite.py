@@ -349,6 +349,24 @@ class Suite(unittest.TestCase):
                         ignore_state=True, save_state=False, send=False, health_out=folder / 'err-health.json',
                     )
             self.assertEqual(list(folder.glob('.health-*.tmp')), [])
+            # Unreadable .env during build/run replaces a previous healthy report with a sanitized fatal report.
+            prev_health = folder / 'prev-health.json'
+            prev_health.write_text('{"ok": true}\n')
+            with (patch('brief.cli.load_dotenv_if_present', side_effect=OSError('unreadable secret.env')),
+                  patch('brief.cli.send_epub_to_kindle') as mock_send,
+                  patch('brief.cli.StateStore.save') as mock_save):
+                with self.assertRaises(OSError):
+                    _run_build(
+                        config_path=folder / 'sources.yaml', state_path=state_file, output_path=folder / 'o.epub',
+                        ignore_state=False, save_state=True, send=True,
+                        health_out=prev_health, env_path=folder / '.env',
+                    )
+                mock_send.assert_not_called()
+                mock_save.assert_not_called()
+            fatal_rep = json.loads(prev_health.read_text())
+            self.assertFalse(fatal_rep['ok'])
+            self.assertEqual(fatal_rep['fatal_error']['error_class'], 'OSError')
+            self.assertNotIn('secret.env', prev_health.read_text())
 
     def test_brief_to_mail_and_kindle(self):
         asyncio.run(self.with_inbox())

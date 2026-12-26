@@ -271,6 +271,8 @@ def _run_build(
     }
     stage = "build"
     try:
+        if env_path is not None:
+            load_dotenv_if_present(env_path)
         brief_cfg = load_config(config_path)
         target_path = output_path or _default_output_path(
             brief_cfg.timezone, Path("out"), now_utc
@@ -444,9 +446,9 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("epub_path", type=Path)
 
     args = parser.parse_args(argv)
-    load_dotenv_if_present(args.env_file)
 
     if args.command == "send":
+        load_dotenv_if_present(args.env_file)
         send_epub_to_kindle(args.epub_path)
         print(f"Sent {args.epub_path.name} via SMTP.")
         return 0
