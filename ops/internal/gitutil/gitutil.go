@@ -262,6 +262,11 @@ func LoadTreeBlobs(ctx context.Context, dir, ref string) (map[string][]byte, err
 
 // SnapshotTar writes a tar stream of regular Git blobs at ref (ignoring export-ignore).
 func SnapshotTar(ctx context.Context, dir, ref string, w io.Writer, paths ...string) error {
+	return SnapshotTarWithExtra(ctx, dir, ref, w, nil, paths...)
+}
+
+// SnapshotTarWithExtra writes regular Git blobs at ref plus extra in-memory files (overriding same paths).
+func SnapshotTarWithExtra(ctx context.Context, dir, ref string, w io.Writer, extra map[string][]byte, paths ...string) error {
 	entries, _, err := ListTree(ctx, dir, ref, paths...)
 	if err != nil {
 		return err
@@ -270,6 +275,9 @@ func SnapshotTar(ctx context.Context, dir, ref string, w io.Writer, paths ...str
 	for _, e := range entries {
 		if e.Mode != "100644" && e.Mode != "100755" {
 			return fmt.Errorf("cannot test a non-regular entry: %q", e.Path)
+		}
+		if _, overridden := extra[e.Path]; overridden {
+			continue
 		}
 		data, err := OutputBytes(ctx, dir, "cat-file", "blob", e.OID)
 		if err != nil {
@@ -286,6 +294,27 @@ func SnapshotTar(ctx context.Context, dir, ref string, w io.Writer, paths ...str
 		}
 		if _, err := tw.Write(data); err != nil {
 			return err
+		}
+	}
+	if len(extra) > 0 {
+		keys := make([]string, 0, len(extra))
+		for k := range extra {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, rel := range keys {
+			data := extra[rel]
+			hdr := &tar.Header{
+				Name: rel,
+				Mode: 0o644,
+				Size: int64(len(data)),
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				return err
+			}
+			if _, err := tw.Write(data); err != nil {
+				return err
+			}
 		}
 	}
 	return tw.Close()

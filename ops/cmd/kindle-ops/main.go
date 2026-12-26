@@ -13,6 +13,7 @@ import (
 
 	"github.com/0xf3dz/kindle-suite/ops/internal/ghapi"
 	"github.com/0xf3dz/kindle-suite/ops/internal/gitutil"
+	"github.com/0xf3dz/kindle-suite/ops/internal/healer"
 	"github.com/0xf3dz/kindle-suite/ops/internal/publish"
 	"github.com/0xf3dz/kindle-suite/ops/internal/review"
 	"github.com/0xf3dz/kindle-suite/ops/internal/revise"
@@ -22,7 +23,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: kindle-ops <poll|review|revise|publish|submit>")
+		fmt.Fprintln(os.Stderr, "usage: kindle-ops <poll|review|revise|heal|publish|submit>")
 		os.Exit(2)
 	}
 	ctx := context.Background()
@@ -34,6 +35,8 @@ func main() {
 		err = cmdReview(ctx)
 	case "revise":
 		err = cmdRevise(ctx)
+	case "heal":
+		err = cmdHeal(ctx)
 	case "publish":
 		err = cmdPublish(ctx)
 	case "submit":
@@ -267,6 +270,79 @@ func runReviseLoop(ctx context.Context, repo string, client *ghapi.Client, pulls
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "\n"))
+	}
+	return nil
+}
+
+func cmdHeal(ctx context.Context) error {
+	lockPath := envOr("HEALER_LOCK_FILE", filepath.Join(state.ConfigDir(), "brief-healer.lock"))
+	unlock, err := state.TryLock(lockPath)
+	if err != nil {
+		if errors.Is(err, state.ErrLocked) {
+			return nil
+		}
+		return err
+	}
+	defer unlock()
+
+	token, err := state.LoadToken("")
+	if err != nil {
+		return err
+	}
+	repo, err := gitutil.ResolveRepo(ctx, "")
+	if err != nil {
+		return err
+	}
+
+	home, _ := os.UserHomeDir()
+	briefDir := envOr("BRIEF_CONFIG_DIR", filepath.Join(home, ".config", "kindle-brief"))
+	healthPath := envOr("BRIEF_HEALTH_FILE", filepath.Join(briefDir, "health.json"))
+	statePath := envOr("HEALER_STATE_FILE", filepath.Join(state.ConfigDir(), "brief-healer.json"))
+
+	minStreak := healer.DefaultMinStreak
+	if v := strings.TrimSpace(os.Getenv("HEALER_MIN_STREAK")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			minStreak = n
+		}
+	}
+	cooldown := int64(healer.DefaultCooldownSeconds)
+	if v := strings.TrimSpace(os.Getenv("HEALER_COOLDOWN_SECONDS")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			cooldown = n
+		}
+	}
+
+	var health healer.HealthReport
+	healthExists := false
+	if _, err := os.Stat(healthPath); err == nil {
+		if err := state.LoadJSON(healthPath, &health); err != nil {
+			return err
+		}
+		healthExists = true
+	}
+	var st healer.State
+	if err := state.LoadJSON(statePath, &st); err != nil {
+		return err
+	}
+	if !healthExists && st.PendingPR == nil && len(st.PendingAlerts) == 0 && len(st.DeferredFailures) == 0 {
+		return nil
+	}
+
+	opts := healer.Options{
+		Repo:            repo,
+		Client:          ghapi.New(token),
+		MinStreak:       minStreak,
+		CooldownSeconds: cooldown,
+		PersistState: func(s *healer.State) error {
+			return state.SaveJSON(statePath, s)
+		},
+	}
+	var reportPtr *healer.HealthReport
+	if healthExists {
+		reportPtr = &health
+	}
+	if healer.HealFromHealth(ctx, opts, reportPtr, &st) {
+		return state.SaveJSON(statePath, &st)
 	}
 	return nil
 }

@@ -290,6 +290,47 @@ func (c *Client) CreateIssueComment(ctx context.Context, repo string, number int
 	return checkStatus(resp, http.MethodPost, path)
 }
 
+// ListPullsByHeadAll lists pull requests (all states) targeting main for owner:branch.
+func (c *Client) ListPullsByHeadAll(ctx context.Context, repo, owner, branch string) ([]PullRequest, error) {
+	q := url.Values{}
+	q.Set("state", "all")
+	q.Set("base", "main")
+	q.Set("head", owner+":"+branch)
+	path := fmt.Sprintf("repos/%s/pulls?%s", repo, q.Encode())
+	resp, data, err := c.do(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkStatus(resp, http.MethodGet, path); err != nil {
+		return nil, err
+	}
+	var pulls []PullRequest
+	if err := json.Unmarshal(data, &pulls); err != nil {
+		return nil, err
+	}
+	return pulls, nil
+}
+
+// UpdatePullBody updates the body of a pull request.
+func (c *Client) UpdatePullBody(ctx context.Context, repo string, number int, body string) error {
+	path := fmt.Sprintf("repos/%s/pulls/%d", repo, number)
+	resp, _, err := c.do(ctx, http.MethodPatch, path, map[string]string{"body": body}, nil)
+	if err != nil {
+		return err
+	}
+	return checkStatus(resp, http.MethodPatch, path)
+}
+
+// CreateIssue opens a GitHub issue on repo.
+func (c *Client) CreateIssue(ctx context.Context, repo, title, body string) error {
+	path := fmt.Sprintf("repos/%s/issues", repo)
+	resp, _, err := c.do(ctx, http.MethodPost, path, map[string]string{"title": title, "body": body}, nil)
+	if err != nil {
+		return err
+	}
+	return checkStatus(resp, http.MethodPost, path)
+}
+
 // DispatchWorkflow dispatches a workflow_dispatch event on ref.
 func (c *Client) DispatchWorkflow(ctx context.Context, repo, workflowFile, ref string, inputs map[string]string) error {
 	path := fmt.Sprintf("repos/%s/actions/workflows/%s/dispatches", repo, workflowFile)
