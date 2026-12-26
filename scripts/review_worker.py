@@ -14,8 +14,24 @@ from pathlib import Path
 
 RECIPE = 'scripts/checks.Dockerfile'
 BUILD_INPUTS = (RECIPE, 'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock')
+TRUSTED_PATHS = (*BUILD_INPUTS, 'scripts/submit.py', 'scripts/publish.py', 'scripts/review_worker.py')
 MAX_PAYLOAD_BYTES = 250000
 DEFAULT_MODEL = 'openai-codex/gpt-6.3-astra'
+AGY_DENY_SETTINGS = json.dumps({
+    'permissions': {
+        'allow': [],
+        'ask': [],
+        'deny': [
+            'command(*)',
+            'read_file(*)',
+            'write_file(*)',
+            'read_url(*)',
+            'execute_url(*)',
+            'download_url(*)',
+            'mcp(*)',
+        ],
+    },
+})
 
 
 def output(*args, **kwargs):
@@ -110,6 +126,13 @@ def review_diff(base, head):
     return diff
 
 
+def needs_workflow_clearance(paths):
+    return any(
+        path.startswith('.github/workflows/') or path in TRUSTED_PATHS
+        for path in paths.decode('utf-8', errors='replace').split('\0') if path
+    )
+
+
 def build_review_payload(base, head, diff):
     parts = ['=== UNIFIED DIFF ===\n', diff]
     total = sum(len(part.encode('utf-8')) for part in parts)
@@ -123,7 +146,14 @@ def build_review_payload(base, head, diff):
         idx += 2
         if not status or status.startswith('D') or not path:
             continue
-        blob = subprocess.check_output(['git', 'show', f'{head}:{path}'])
+        tree_entry = subprocess.check_output(['git', 'ls-tree', '-z', head, '--', path]).split(b'\0')[0]
+        if not tree_entry:
+            continue
+        metadata, _ = tree_entry.split(b'\t', 1)
+        mode, _, oid = metadata.split()
+        if mode not in (b'100644', b'100755'):
+            raise ValueError(f'Non-regular entry cannot be reviewed automatically: {path}')
+        blob = subprocess.check_output(['git', 'cat-file', 'blob', oid])
         if b'\0' in blob:
             raise ValueError(f'Binary file cannot be reviewed automatically: {path}')
         text = blob.decode('utf-8')
@@ -210,8 +240,8 @@ def run_agy_review(prompt, payload, schema, env, model_spec):
         if len(text.encode('utf-8')) > 110000:
             raise RuntimeError('Review diff exceeds agy command-line limit.')
     args = ['agy', '-p', text, '--no-server', '--disable-slash-commands',
-            '--print-timeout', '240s', '--output-format', 'json',
-            '--json-schema', json.dumps(schema)]
+            '--settings', AGY_DENY_SETTINGS, '--print-timeout', '240s',
+            '--output-format', 'json', '--json-schema', json.dumps(schema)]
     if model:
         args.extend(['--model', model])
     with tempfile.TemporaryDirectory() as directory:
@@ -292,9 +322,12 @@ def review_pr(repo, pr, key, token, state):
     run('git', 'merge-base', '--is-ancestor', base, head)
     if head == base:
         return False
+    changed_paths = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', base, head])
     clearance = subprocess.run(['git', 'config', '--local', '--get', 'suite.workflowClearance'],
                                text=True, capture_output=True)
     cleared = clearance.stdout.strip() == head
+    if needs_workflow_clearance(changed_paths) and not cleared:
+        return False
     try:
         diff = review_diff(base, head)
         payload = build_review_payload(base, head, diff)
@@ -305,7 +338,7 @@ def review_pr(repo, pr, key, token, state):
         return True
     try:
         isolated_check(base, head, cleared=cleared)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         verdict = {'decision': 'REQUEST_CHANGES', 'reason': str(exc)[:3000]}
         dispatch_verdict(repo, number, base, head, verdict, key, token)
         state[state_key] = {'decision': verdict['decision'], 'dispatched_at': int(time.time())}
