@@ -427,6 +427,12 @@ func HealFromHealth(ctx context.Context, opts Options, health *HealthReport, st 
 		cooldown = DefaultCooldownSeconds
 	}
 	owner := strings.SplitN(opts.Repo, "/", 2)[0]
+	if st.Streaks == nil {
+		st.Streaks = map[string]int{}
+	}
+	if st.Cooldowns == nil {
+		st.Cooldowns = map[string]int64{}
+	}
 	changed := FlushPendingAlerts(ctx, opts.Client, opts.Repo, st, now)
 
 	actionable, updatedStreaks := UpdateStreaks(health, st, minStreak, cooldown, now)

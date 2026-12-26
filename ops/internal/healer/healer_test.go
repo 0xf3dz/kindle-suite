@@ -154,6 +154,29 @@ func TestStreaksSMTPPrivacyAndPendingAlerts(t *testing.T) {
 	if len(smtpState.PendingAlerts) != 0 || smtpState.Cooldowns["delivery:smtp"] != 4060 {
 		t.Fatalf("expected flushed alert with cooldown: %+v", smtpState)
 	}
+
+	// Regression: DeferredFailures with nil Cooldowns and unchanged health timestamp must not panic.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "api error", http.StatusBadGateway)
+	}))
+	defer errSrv.Close()
+	errClient := ghapi.New("tok")
+	errClient.BaseURL = errSrv.URL
+	nilMapState := &State{
+		LastTimestamp: "2026-12-28T19:00:00Z",
+		Streaks:       map[string]int{"weather:bom": 2},
+		Cooldowns:     nil,
+		DeferredFailures: []Failure{
+			{Key: "weather:bom", Kind: "weather", Source: "bom", ErrorClass: "RuntimeError", Streak: 2},
+		},
+	}
+	sameHealth := &HealthReport{Timestamp: "2026-12-28T19:00:00Z", OK: true}
+	if !HealFromHealth(context.Background(), Options{Repo: "owner/project", Client: errClient, Now: 5000}, sameHealth, nilMapState) {
+		t.Fatal("expected deferred failure error path to record cooldown and pending alert")
+	}
+	if nilMapState.Cooldowns["weather:bom"] != 5000 || len(nilMapState.PendingAlerts) != 1 {
+		t.Fatalf("expected cooldown + queued alert without panic: %+v", nilMapState)
+	}
 }
 
 func TestConfigInvariantsAndIdempotentStructuredPlan(t *testing.T) {
