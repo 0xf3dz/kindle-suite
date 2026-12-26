@@ -2,6 +2,7 @@
 
 | Tool | Location | Purpose |
 | --- | --- | --- |
+| [Book glossary](#book-glossary) | `glossary/`, `koreader/` | Send an EPUB and its offline glossary to KOReader over SSH. |
 | [Kindle Brief](#kindle-brief) | `kindle-brief/` | Build a newspaper-style EPUB from news feeds and forecasts. |
 | [EPUB to AZW3](#epub-to-azw3) | Repository root | Convert a book on your Mac and transfer it over Wi-Fi. |
 
@@ -66,6 +67,63 @@ The owner must inspect changes to these files before clearance:
 - `kindle-brief/pyproject.toml` and `kindle-brief/uv.lock`
 Only the owner may grant clearance with `git config --local suite.workflowClearance "$(git rev-parse HEAD)"`.
 The key on the VPS protects review signing from branch code in Docker and from author sessions.
+
+## Book glossary
+
+Use Python 3.11 or later and KOReader v2026.07.1. Configure the `kindle` SSH alias for your Kindle.
+The device needs `tar` and `sha256sum`. Use `--host ALIAS` for another SSH alias.
+
+### Send a book
+
+Use only books that you can share with the model provider. This command sends the book text in batches
+to Muse Glimmer 1.5 through `omp` on your computer. Check the provider terms and account limits first.
+The converter and Kindle Brief do not use this service.
+
+1. Install `omp` and use `/login stencil`.
+2. Close KOReader and install the plugin once: `python3 -m glossary install`.
+3. Send each book with `python3 -m glossary send "/path/to/book.epub"`.
+4. Open the EPUB in KOReader. Press and hold a term to see its definition.
+5. Use the native Vocabulary Builder controls to save the word for review.
+
+`send` prepares both files before transfer. It puts the EPUB and `book.epub.glossary.json` in `/mnt/us/books/`.
+It refuses a different edition with the same filename. Keep the two files together. If you rename the book,
+rename the glossary too. A direct `scp` transfer does not create a glossary.
+
+Use `python3 -m glossary build "/path/to/book.epub"` for a local preview. The command prints the JSON path.
+You can correct definitions there before `send`. The suite reuses the glossary for identical EPUB bytes.
+Keep `output/glossaries/` private. It contains definitions and cached model replies with short excerpts.
+To regenerate a book, remove its generated JSON. Remove `output/glossaries/batches/` to discard the shared batch cache.
+
+The generator selects up to 768 terms from the EPUB in chapter order. It checks literal spellings and evidence
+from the first occurrence. The model can miss terms or make errors. The context limit reduces spoiler risk
+but cannot exclude spoilers. A failed build stops delivery. Repeat the command to reuse validated batches.
+
+### Enable new definitions over Wi-Fi
+
+The offline glossary works without a server. For an unknown term, the plugin shows exact dictionary matches
+and queues the term with up to 1,500 bytes of local context. If you configure a server, the plugin sends
+these requests when the book opens or the network returns. The server passes the title, author, term and
+context to Glimmer. Use **Retry queued glossary lookups** for a manual attempt.
+
+1. On your private server, install the suite and `omp`. Sign in to Stencil as the service user.
+2. Generate a separate token with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`.
+3. Set `GLOSSARY_TOKEN` in the private environment of the server and the Mac. Keep it out of Git.
+4. Run the service as an unprivileged user. Use a private, persistent directory for the database:
+
+   ```sh
+   python3 -m glossary serve --database "$HOME/book-definitions.sqlite3"
+   ```
+
+5. Configure your HTTPS reverse proxy to forward only `POST /define` to `http://127.0.0.1:8791/define`.
+   Use a public trusted certificate and a timeout above 25 seconds. Restrict access to your device if possible.
+6. Close KOReader. Run `python3 -m glossary install --url https://YOUR-HOST/define` on the Mac.
+   The plugin stores this token in `koreader/settings/book_glossary.json` on the Kindle. Protect access to the device.
+   A later install without `--url` preserves the configuration. Remove the JSON file to turn off live requests.
+
+The Kindle saves successful answers in `koreader/settings/book_glossary.sqlite3`. The server keeps a second
+copy. The same term in the same edition needs no new request, even after a restart. The glossary preserves
+case and recognises explicit aliases. Select **Redefine in context** to replace a definition for this book.
+A failed request leaves the previous definition intact. Pending excerpts stay on the Kindle until success.
 
 ## Kindle Brief
 

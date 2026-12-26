@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Send each EPUB with an offline KOReader glossary. Save new definitions for repeat use without Wi-Fi.
+
 - Use `git submit` to test a change locally and open or update a pull request.
 - Require a fresh agent review and the GitHub end-to-end tests before merge to `main`.
 - Test the brief and book conversion without delivery to a real Kindle.
