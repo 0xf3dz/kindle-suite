@@ -118,11 +118,43 @@ end}
 package.loaded.json = {decode = function(data) return data end}
 package.loaded["ui/widget/container/widgetcontainer"] = {extend = function(_, class) return class end}
 package.loaded["ui/widget/dictquicklookup"] = {window_list = {}}
-package.loaded["ui/widget/infomessage"] = {}
+local shown, closed, search_input = {}, {}, ""
+package.loaded["ui/widget/infomessage"] = {new = function(_, spec)
+    spec.kind = "InfoMessage"
+    return spec
+end}
+package.loaded["ui/widget/menu"] = {new = function(_, spec)
+    spec.kind = "Menu"
+    function spec:onMenuSelect(item) self.selected = item end
+    return spec
+end}
+package.loaded["ui/widget/textviewer"] = {new = function(_, spec)
+    spec.kind = "TextViewer"
+    return spec
+end}
+package.loaded["ui/widget/inputdialog"] = {new = function(_, spec)
+    spec.kind = "InputDialog"
+    function spec:getInputText() return search_input end
+    function spec:onShowKeyboard() self.keyboard_shown = true end
+    return spec
+end}
 package.loaded["ui/network/manager"] = {isConnected = function() return true end}
 package.loaded["ui/trapper"] = {}
-package.loaded["ui/uimanager"] = {}
-package.loaded["ffi/utf8proc"] = {}
+package.loaded["ui/uimanager"] = {
+    show = function(_, widget) shown[#shown + 1] = widget end,
+    close = function(_, widget) closed[#closed + 1] = widget end,
+}
+local ok_utf8 = pcall(require, "ffi/utf8proc")
+if not ok_utf8 then
+    package.loaded["ffi/utf8proc"] = {
+        lowercase = string.lower,
+        uppercase_dumb = string.upper,
+        count = function(text)
+            local _, n = text:gsub("[^\128-\191]", "")
+            return n
+        end,
+    }
+end
 local openStore = Store.open
 Store.open = function(_, data) return openStore(database, data) end
 local requests = 0
@@ -132,9 +164,9 @@ Service.start = function(_, payload)
 end
 local Plugin = dofile("koreader/bookglossary.koplugin/main.lua")
 local function native(_, word) return "native:" .. word end
-local function openReader()
+local function openReader(vocabbuilder)
     local dict = {onLookupWord = native, addToDictButtons = function(self, button) self.button = button end}
-    local ui = {dictionary = dict, menu = {registerToMainMenu = function() end}}
+    local ui = {dictionary = dict, menu = {registerToMainMenu = function() end}, vocabbuilder = vocabbuilder}
     local plugin = setmetatable({document = {file = book}, ui = ui}, {__index = Plugin})
     plugin:init()
     return plugin, dict
@@ -149,9 +181,117 @@ plugin:addToMainMenu(reader_menu)
 assert(reader_menu.bookglossary.text == "Book Glossary" and reader_menu.bookglossary.sorting_hint == "search")
 assert(reader_menu.bookglossary_retry.callback)
 assert(select(2, plugin.store:lookup("Chat")) == "A bar.")
+
+-- Exercise Browser.show with empty saved definitions and no Vocabulary Builder.
+reader_menu.bookglossary.callback()
+local menu = shown[#shown]
+assert(menu.kind == "Menu" and menu.title == "Book Glossary (3)" and menu.subtitle == "Neuromancer")
+assert(menu.is_borderless == true and menu.is_popout == false and type(menu.close_callback) == "function")
+assert(#menu.item_table == 7)
+assert(menu.item_table[1].text == "Search…")
+assert(menu.item_table[2].text == "A–Z" and #menu.item_table[2].sub_item_table == 2)
+assert(menu.item_table[2].sub_item_table[1].text == "C" and menu.item_table[2].sub_item_table[1].mandatory == "2")
+assert(menu.item_table[2].sub_item_table[2].text == "I" and menu.item_table[2].sub_item_table[2].mandatory == "1")
+assert(menu.item_table[3].text == "Categories" and #menu.item_table[3].sub_item_table == 3)
+assert(menu.item_table[3].sub_item_table[1].text == "location" and menu.item_table[3].sub_item_table[1].mandatory == "1")
+assert(menu.item_table[3].sub_item_table[2].text == "person" and menu.item_table[3].sub_item_table[2].mandatory == "1")
+assert(menu.item_table[3].sub_item_table[3].text == "technology" and menu.item_table[3].sub_item_table[3].mandatory == "1")
+local empty_saved = menu.item_table[4]
+assert(empty_saved.text == "Saved definitions" and empty_saved.mandatory == "0")
+assert(empty_saved.sub_item_table == nil and empty_saved.select_enabled == false and empty_saved.dim == true)
+assert(empty_saved.separator == true)
+assert(menu.item_table[5].text == "Case" and menu.item_table[5].mandatory == "Person")
+assert(menu.item_table[6].text == "Chatsubo" and menu.item_table[6].mandatory == "Location")
+assert(menu.item_table[7].text == "ICE" and menu.item_table[7].mandatory == "Technology")
+local before_closed = #closed
+menu.close_callback()
+assert(#closed == before_closed + 1 and closed[#closed] == menu)
+
+-- Populate saved definitions (refreshed seed, standalone, and multi-byte) and Vocabulary Builder.
+plugin.store:enqueue("Chatsubo", "At the Chat", true)
+assert(plugin.store:resolve(plugin.store:pending().id, "A bar in Chiba."))
+plugin.store:enqueue("case", "Lowercase term", false)
+assert(plugin.store:resolve(plugin.store:pending().id, "A container."))
+plugin.store:enqueue("Éclair", "A pastry context", false)
+assert(plugin.store:resolve(plugin.store:pending().id, "A pastry."))
 plugin.store:enqueue("pending", "Original edition context", false)
 plugin:onReaderReady()
 assert(requests == 1)
+
+local vocab_opened = 0
+plugin.ui.vocabbuilder = {onShowVocabBuilder = function() vocab_opened = vocab_opened + 1 end}
+reader_menu.bookglossary.callback()
+menu = shown[#shown]
+assert(menu.kind == "Menu" and menu.title == "Book Glossary (5)" and menu.subtitle == "Neuromancer")
+assert(menu.is_borderless == true and menu.is_popout == false and #menu.item_table == 10)
+local az = menu.item_table[2].sub_item_table
+assert(#az == 3 and az[1].text == "C" and az[1].mandatory == "3")
+assert(az[1].sub_item_table[1].text == "Case" and az[1].sub_item_table[2].text == "case"
+    and az[1].sub_item_table[3].text == "Chatsubo")
+assert(az[2].text == "I" and az[2].mandatory == "1" and az[3].text == "É" and az[3].mandatory == "1")
+local cats = menu.item_table[3].sub_item_table
+assert(#cats == 4 and cats[1].text == "location" and cats[2].text == "person")
+assert(cats[3].text == "saved definition" and cats[3].mandatory == "2" and cats[4].text == "technology")
+local saved_item = menu.item_table[4]
+assert(saved_item.text == "Saved definitions" and saved_item.mandatory == "3")
+assert(#saved_item.sub_item_table == 3 and saved_item.select_enabled == true and saved_item.dim == false)
+assert(not saved_item.separator)
+local vocab_item = menu.item_table[5]
+assert(vocab_item.text == "Vocabulary Builder" and vocab_item.separator == true)
+vocab_item.callback()
+assert(vocab_opened == 1)
+assert(menu.item_table[6].text == "Case" and menu.item_table[6].mandatory == "Person")
+assert(menu.item_table[7].text == "case" and menu.item_table[7].mandatory == "Saved")
+assert(menu.item_table[8].text == "Chatsubo" and menu.item_table[8].mandatory == "Saved")
+assert(menu.item_table[9].text == "ICE" and menu.item_table[9].mandatory == "Technology")
+assert(menu.item_table[10].text == "Éclair" and menu.item_table[10].mandatory == "Saved")
+
+-- Entry display formatting across seed, saved-only, refreshed, and alias-free entries.
+menu.item_table[6].callback()
+assert(shown[#shown].kind == "TextViewer" and shown[#shown].title == "Case"
+    and shown[#shown].text == "Person\nAlso: Henry\n\nA hacker.")
+menu.item_table[7].callback()
+assert(shown[#shown].kind == "TextViewer" and shown[#shown].title == "case"
+    and shown[#shown].text == "Saved definition\n\nA container.")
+menu.item_table[8].callback()
+assert(shown[#shown].kind == "TextViewer" and shown[#shown].title == "Chatsubo"
+    and shown[#shown].text == "Location · Saved definition\nAlso: Chat\n\nA bar in Chiba.")
+menu.item_table[9].callback()
+assert(shown[#shown].kind == "TextViewer" and shown[#shown].title == "ICE"
+    and shown[#shown].text == "Technology\n\nSecurity software.")
+
+-- Offline search across terms, aliases, definitions, plain punctuation, cancel, and empty queries.
+local function runSearch(query, cancel)
+    menu.selected = nil
+    search_input = query
+    menu.item_table[1].callback()
+    local dialog = shown[#shown]
+    assert(dialog.kind == "InputDialog" and dialog.keyboard_shown)
+    assert(dialog.buttons[1][1].text == "Cancel" and dialog.buttons[1][2].text == "Search")
+    local closed_count = #closed
+    dialog.buttons[1][cancel and 1 or 2].callback()
+    assert(#closed == closed_count + 1 and closed[#closed] == dialog)
+    return menu.selected
+end
+assert(runSearch("ICE", true) == nil)
+assert(runSearch("   ", false) == nil)
+local hit = runSearch("  ICE  ", false)
+assert(hit.text == "Search: ice" and #hit.sub_item_table == 1 and hit.sub_item_table[1].text == "ICE")
+hit = runSearch("HENRY", false)
+assert(hit.text == "Search: henry" and #hit.sub_item_table == 1 and hit.sub_item_table[1].text == "Case")
+hit = runSearch("chiba.", false)
+assert(hit.text == "Search: chiba." and #hit.sub_item_table == 1 and hit.sub_item_table[1].text == "Chatsubo")
+if ok_utf8 then
+    hit = runSearch("éclair", false)
+    assert(hit.text == "Search: éclair" and #hit.sub_item_table == 1 and hit.sub_item_table[1].text == "Éclair")
+end
+hit = runSearch("bar.", false)
+assert(hit.text == "Search: bar." and #hit.sub_item_table == 1)
+assert(hit.sub_item_table[1].text == "No matches" and hit.sub_item_table[1].select_enabled == false
+    and hit.sub_item_table[1].dim == true)
+before_closed = #closed
+menu.close_callback()
+assert(#closed == before_closed + 1 and closed[#closed] == menu)
 
 -- Neither a known term nor a miss may reach the glossary after replacement.
 Store.lookup = function() error("Unexpected glossary lookup for replacement EPUB") end
@@ -161,6 +301,10 @@ plugin:onNetworkConnected()
 assert(not plugin.store and dict.onLookupWord == native and requests == 1)
 assert(dict:onLookupWord("Chat") == "native:Chat")
 assert(dict:onLookupWord("unknown") == "native:unknown")
+local before_shown = #shown
+reader_menu.bookglossary.callback()
+assert(#shown == before_shown + 1 and shown[#shown].kind == "InfoMessage")
+assert(shown[#shown].text == "Book glossary unavailable.")
 
 -- Reopening the replacement must not install hooks or process the old queue.
 plugin, dict = openReader()
@@ -171,6 +315,19 @@ plugin:retry()
 assert(dict:onLookupWord("Chat") == "native:Chat")
 assert(dict:onLookupWord("unknown") == "native:unknown")
 assert(requests == 1)
+
+-- A replacement immediately before opening the browser must reject and notify.
+replaceBook("abc")
+plugin, dict = openReader()
+assert(plugin.store and dict.onLookupWord ~= native)
+local replaced_menu = {}
+plugin:addToMainMenu(replaced_menu)
+replaceBook("xyz")
+before_shown = #shown
+replaced_menu.bookglossary.callback()
+assert(#shown == before_shown + 1 and shown[#shown].kind == "InfoMessage")
+assert(shown[#shown].text == "Book glossary unavailable.")
+assert(not plugin.store and dict.onLookupWord == native and requests == 1)
 
 -- A replacement immediately before a lookup must also fall back to native.
 replaceBook("abc")

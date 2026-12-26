@@ -96,7 +96,8 @@ function Browser.show(store, vocabulary)
     for _, row in ipairs(rows) do items[#items + 1] = row end
     menu = Menu:new{
         title = "Book Glossary (" .. #rows .. ")", subtitle = store.title,
-        item_table = items, is_borderless = true,
+        item_table = items, is_borderless = true, is_popout = false,
+        close_callback = function() UIManager:close(menu) end,
     }
     UIManager:show(menu)
 end
