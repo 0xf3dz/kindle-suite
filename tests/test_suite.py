@@ -81,13 +81,13 @@ class Suite(unittest.TestCase):
     def test_unnamed_feed_extraction_report_omits_article_credentials(self):
         import httpx
 
-        from brief.cli import _write_health_report
+        from brief.cli import _open_pinned_parent_dir, _write_health_report_fd
         from brief.fetch import _extract_web_article
 
         url = 'https://privateuser:privatepass@example.org/article'
         transport = httpx.MockTransport(lambda request: httpx.Response(200, text='<p>Article</p>'))
         with tempfile.TemporaryDirectory() as tmp, httpx.Client(transport=transport) as client:
-            health_path = Path(tmp) / 'health.json'
+            health_path = (Path(tmp) / 'health.json').resolve()
             for error, expected in [(None, 'EmptyExtractionError'), (ValueError(url), 'ValueError')]:
                 with self.subTest(error_class=expected):
                     diagnostics = []
@@ -95,7 +95,11 @@ class Suite(unittest.TestCase):
                         _extract_web_article(
                             client, url, source='', section='local', diagnostics=diagnostics,
                         )
-                    _write_health_report(health_path, {'failures': diagnostics})
+                    fd = _open_pinned_parent_dir(health_path)
+                    try:
+                        _write_health_report_fd(fd, health_path.name, {'failures': diagnostics})
+                    finally:
+                        os.close(fd)
                     raw_health = health_path.read_text()
                     self.assertNotIn('privateuser', raw_health)
                     self.assertNotIn('privatepass', raw_health)
