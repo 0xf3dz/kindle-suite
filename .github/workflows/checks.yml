@@ -23,15 +23,53 @@ jobs:
     name: Suite E2E
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Stage minimal Docker build context
+          fetch-depth: 0
+      - name: Detect docs-only pull request
+        id: changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           python3 -I - <<'PY'
           import os, subprocess
+          from pathlib import Path
+
+          base = os.environ['BASE_SHA']
+          raw = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', base, 'HEAD'])
+          files = [p.decode('utf-8', errors='replace') for p in raw.split(b'\0') if p]
+          agent_docs = {'agents.md', 'claude.md', 'gemini.md'}
+
+          def is_plain_doc(path):
+              parts = Path(path).parts
+              if not parts or any(part.startswith('.') for part in parts):
+                  return False
+              if parts[0].lower() == 'scripts':
+                  return False
+              name = parts[-1].lower()
+              return name.endswith('.md') and name not in agent_docs
+
+          docs_only = bool(files) and all(is_plain_doc(p) for p in files)
+          out = os.environ.get('GITHUB_OUTPUT')
+          if out:
+              with open(out, 'a', encoding='utf-8') as handle:
+                  handle.write(f"docs_only={'true' if docs_only else 'false'}\n")
+          PY
+      - name: Skip Docker E2E for docs-only pull request
+        if: steps.changes.outputs.docs_only == 'true'
+        run: echo "Docs-only pull request; skipping Docker E2E."
+      - name: Stage minimal Docker build context
+        id: stage
+        if: steps.changes.outputs.docs_only != 'true'
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, os, subprocess
           from pathlib import Path
 
           dest = Path(os.environ.get('CHECKS_CTX_DIR', '/tmp/checks-ctx'))
@@ -52,16 +90,88 @@ jobs:
               found.add(rel)
           if found != set(inputs):
               raise SystemExit(f'Missing required build inputs: {sorted(set(inputs) - found)}')
+          repo = os.environ.get('GITHUB_REPOSITORY', 'local/kindle-suite').lower()
+          digest = hashlib.sha256(entries).hexdigest()[:12]
+          image = f'ghcr.io/{repo}/checks:{digest}'
+          out_file = os.environ.get('GITHUB_OUTPUT')
+          if out_file:
+              with open(out_file, 'a', encoding='utf-8') as handle:
+                  handle.write(f'image={image}\n')
           PY
-      - name: Build cached offline test image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: /tmp/checks-ctx
-          file: /tmp/checks-ctx/scripts/checks.Dockerfile
-          load: true
-          tags: kindle-suite-checks:ci
-          cache-from: type=gha
-          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=min' || '' }}
-      - name: Test the merged tree without credentials or host mounts
+      - name: Pull cached offline test image or build locally
+        if: steps.changes.outputs.docs_only != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.stage.outputs.image }}
         run: |
-          tar --exclude=.git -cf - . | docker run --rm --network=none -i kindle-suite-checks:ci
+          if [ -n "$GH_TOKEN" ]; then
+            printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null 2>&1 || true
+          fi
+          if ! docker pull -q "$IMAGE"; then
+            docker build -q -t "$IMAGE" -f /tmp/checks-ctx/scripts/checks.Dockerfile /tmp/checks-ctx
+          fi
+      - name: Test the merged tree without credentials or host mounts
+        if: steps.changes.outputs.docs_only != 'true'
+        env:
+          IMAGE: ${{ steps.stage.outputs.image }}
+        run: |
+          tar --exclude=.git -cf - . | docker run --rm --network=none -i "$IMAGE"
+
+  publish-image:
+    name: Publish cached E2E image
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [suite]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Stage minimal Docker build context
+        id: stage
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, os, subprocess
+          from pathlib import Path
+
+          dest = Path(os.environ.get('CHECKS_CTX_DIR', '/tmp/checks-ctx'))
+          inputs = ('scripts/checks.Dockerfile', 'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock')
+          entries = subprocess.check_output(['git', 'ls-tree', '-z', 'HEAD', '--', *inputs])
+          found = set()
+          for entry in entries.split(b'\0'):
+              if not entry:
+                  continue
+              meta, raw_path = entry.split(b'\t', 1)
+              mode, _, oid = meta.split()
+              rel = raw_path.decode('utf-8')
+              if mode not in (b'100644', b'100755'):
+                  raise SystemExit(f'Refusing non-regular build input: {rel}')
+              out = dest / rel
+              out.parent.mkdir(parents=True, exist_ok=True)
+              out.write_bytes(subprocess.check_output(['git', 'cat-file', 'blob', oid]))
+              found.add(rel)
+          if found != set(inputs):
+              raise SystemExit(f'Missing required build inputs: {sorted(set(inputs) - found)}')
+          repo = os.environ.get('GITHUB_REPOSITORY', 'local/kindle-suite').lower()
+          digest = hashlib.sha256(entries).hexdigest()[:12]
+          image = f'ghcr.io/{repo}/checks:{digest}'
+          out_file = os.environ.get('GITHUB_OUTPUT')
+          if out_file:
+              with open(out_file, 'a', encoding='utf-8') as handle:
+                  handle.write(f'image={image}\n')
+          PY
+      - name: Push content-hashed E2E image to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.stage.outputs.image }}
+        run: |
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "Image $IMAGE already published."
+            exit 0
+          fi
+          docker build -q -t "$IMAGE" -f /tmp/checks-ctx/scripts/checks.Dockerfile /tmp/checks-ctx
+          docker push -q "$IMAGE"
