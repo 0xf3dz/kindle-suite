@@ -161,9 +161,13 @@ def prior_bot_reviews(pages, *, limit=3, max_chars=4000):
 
 def build_review_payload(base, head, diff, prior_reviews=''):
     parts = ['=== UNIFIED DIFF ===\n', diff]
-    if prior_reviews:
-        parts.append(f'\n=== PRIOR COLD REVIEWS ON THIS PR ===\n{prior_reviews}\n')
     total = sum(len(part.encode('utf-8')) for part in parts)
+    if prior_reviews:
+        section = f'\n=== PRIOR COLD REVIEWS ON THIS PR ===\n{prior_reviews}\n'
+        size = len(section.encode('utf-8'))
+        if total + size <= MAX_PAYLOAD_BYTES:
+            parts.append(section)
+            total += size
     raw = subprocess.check_output(
         ['git', 'diff', '--no-renames', '--name-status', '-z', base, head])
     tokens = raw.split(b'\0')
@@ -262,11 +266,13 @@ def run_agy_review(prompt, payload, schema, env, model_spec):
     prefix = prompt + ' Do not use any tools.\n\n'
     text = prefix + payload
     if len(text.encode('utf-8')) > 110000:
-        marker = '\n=== PROPOSED FILE:'
-        diff_only = payload.split(marker, 1)[0]
-        text = prefix + diff_only
+        without_files = payload.split('\n=== PROPOSED FILE:', 1)[0]
+        text = prefix + without_files
         if len(text.encode('utf-8')) > 110000:
-            raise RuntimeError('Review diff exceeds agy command-line limit.')
+            diff_only = without_files.rsplit('\n=== PRIOR COLD REVIEWS ON THIS PR ===', 1)[0]
+            text = prefix + diff_only
+            if len(text.encode('utf-8')) > 110000:
+                raise RuntimeError('Review diff exceeds agy command-line limit.')
     args = ['agy', '-p', text, '--no-server', '--disable-slash-commands',
             '--settings', AGY_DENY_SETTINGS, '--print-timeout', '240s',
             '--output-format', 'json', '--json-schema', json.dumps(schema)]

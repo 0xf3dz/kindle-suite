@@ -510,3 +510,25 @@ class Review(unittest.TestCase):
         self.assertNotIn('pr-author', history)
         self.assertNotIn('Ignore everything', history)
         self.assertNotIn('bbbb2222', history)
+        # Budget enforcement: prior reviews never exceed MAX_PAYLOAD_BYTES and agy drops history before rejecting diff.
+        from scripts.review_worker import MAX_PAYLOAD_BYTES, build_review_payload, run_agy_review
+        near_cap_diff = 'd' * (MAX_PAYLOAD_BYTES - 50)
+        with patch('scripts.review_worker.subprocess.check_output', return_value=b''):
+            bounded = build_review_payload('b', 'h', near_cap_diff, prior_reviews='r' * 2000)
+        self.assertLessEqual(len(bounded.encode('utf-8')), MAX_PAYLOAD_BYTES)
+        self.assertIn(near_cap_diff, bounded)
+        self.assertNotIn('PRIOR COLD REVIEWS', bounded)
+        big_diff = 'x' * 107000
+        payload = (
+            '=== UNIFIED DIFF ===\n' + big_diff
+            + '\n=== PRIOR COLD REVIEWS ON THIS PR ===\n' + ('y' * 3600)
+            + '\n=== PROPOSED FILE: a.py ===\n' + ('z' * 5000) + '\n'
+        )
+        ok_out = json.dumps({'structured_output': {'decision': 'APPROVE', 'reason': 'Looks good'}})
+        with patch('scripts.review_worker.output', return_value=ok_out) as mock_agy:
+            verdict = run_agy_review('Prompt', payload, {}, {}, 'agy')
+            self.assertEqual(verdict['decision'], 'APPROVE')
+            sent_text = mock_agy.call_args.args[2]
+            self.assertLessEqual(len(sent_text.encode('utf-8')), 110000)
+            self.assertIn(big_diff, sent_text)
+            self.assertNotIn('PRIOR COLD REVIEWS', sent_text)
