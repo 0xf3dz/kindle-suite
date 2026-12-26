@@ -124,8 +124,9 @@ class Suite(unittest.TestCase):
                 bad = page.request.post(address + '/api/convert?filename=bad.epub', data=b'not a zip')
                 self.assertEqual(bad.status, 400)
                 self.assertEqual(page.request.get(address + '/api/imports').json()['imports'], [])
+                page.locator('#importCommand.selected').wait_for()
                 with page.expect_file_chooser() as picker:
-                    page.keyboard.press('Enter')
+                    page.locator('#importCommand').click()
                 picker.value.set_files(str(book))
                 page.locator('#result').wait_for(timeout=90000)
                 kindle = page.locator('#kindleUrl').inner_text()
