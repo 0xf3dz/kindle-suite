@@ -49,8 +49,13 @@ def publish(number, result, pages):
                 raise SystemExit('Conflicting or dismissed verdict. Submit a new revision.')
             review = previous
     if review is None:
+        body = f"<!-- {marker} -->\nCold review of `{head}` after local end-to-end tests.\n\n"
+        if not approve:
+            owner = result['repo'].split('/')[0]
+            body += (f"@{owner} The merge is blocked. Please decide whether the agent should "
+                     "revise this change or close the pull request.\n\n")
         review = api(f'pulls/{number}/reviews', event=result['decision'], commit_id=head,
-                     body=f"<!-- {marker} -->\nCold review of `{head}` after local end-to-end tests.\n\n{result['reason']}")
+                     body=body + result['reason'])
     api(f'statuses/{head}', state='success' if approve else 'failure', context='Cold review',
         description='Approved' if approve else 'Changes requested', target_url=review['html_url'])
 

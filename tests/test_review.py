@@ -14,13 +14,31 @@ from scripts.submit import require_text, require_workflow_clearance, snapshot, t
 
 
 class Review(unittest.TestCase):
+    def test_rejection_mentions_owner_once_and_blocks_merge(self):
+        result = {'repo': 'owner/project', 'head': 'new', 'decision': 'REQUEST_CHANGES',
+                  'reason': 'The export omits the last article.'}
+        saved = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'new',
+                 'state': 'CHANGES_REQUESTED', 'html_url': 'https://example.org/review'}
+        with patch('scripts.publish.api', side_effect=[saved, TimeoutError(), {}]) as api:
+            with self.assertRaises(TimeoutError):
+                publish(3, result, [[]])
+            saved['body'] = api.call_args_list[0].kwargs['body']
+            publish(3, result, [[saved]])
+            review, _, status = api.call_args_list
+            self.assertEqual(review.kwargs['event'], 'REQUEST_CHANGES')
+            self.assertEqual(saved['body'].count('@owner'), 1)
+            self.assertIn(result['reason'], saved['body'])
+            self.assertEqual(status.args, ('statuses/new',))
+            self.assertEqual(status.kwargs['state'], 'failure')
+            self.assertEqual(status.kwargs['target_url'], saved['html_url'])
+
     def test_replay_after_rejection(self):
         review = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'new', 'state': 'CHANGES_REQUESTED'}
         with self.assertRaises(SystemExit):
             publish(3, {'decision': 'APPROVE', 'head': 'new'}, [[], [review]])
 
     def test_repair_missing_status(self):
-        result = {'decision': 'APPROVE', 'reason': 'ok', 'head': 'new'}
+        result = {'repo': 'owner/project', 'decision': 'APPROVE', 'reason': 'ok', 'head': 'new'}
         saved = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'new',
                  'state': 'APPROVED', 'html_url': 'https://example.org/review'}
         with patch('scripts.publish.api', side_effect=[saved, TimeoutError(), {}]) as api:
@@ -32,6 +50,7 @@ class Review(unittest.TestCase):
                              ['pulls/3/reviews', 'statuses/new', 'statuses/new'])
             self.assertEqual(api.call_args.kwargs['target_url'], saved['html_url'])
             self.assertEqual(api.call_args.kwargs['state'], 'success')
+            self.assertNotIn('@owner', saved['body'])
 
     def test_workflow_push_needs_current_clearance(self):
         for name in ('.github/workflows/new.yml', 'scripts/checks.Dockerfile', 'scripts/submit.py', 'scripts/publish.py',
