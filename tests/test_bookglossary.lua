@@ -64,10 +64,24 @@ local stale = store:pending()
 store:enqueue(term, "A new context", true)
 assert(not store:resolve(stale.id, "Wrong meaning."))
 assert(select(2, lookup("Chatsubo")) == "A bar in Chiba.")
+store:enqueue("unanswered", "Do not display me", false)
+local listed = {}
+for _, entry in ipairs(store:entries()) do
+    assert(not listed[entry.term])
+    listed[entry.term] = entry
+end
+assert(not listed.Chat and not listed.unanswered)
+assert(listed.Chatsubo.definition == "A bar in Chiba." and listed.Chatsubo.saved)
+assert(listed.Chatsubo.category == "Location" and listed.Chatsubo.aliases[1] == "Chat")
+assert(listed.case.saved and listed.case.definition == "A container.")
+assert(not listed.Case.saved and listed.Case.definition == "A hacker.")
+local unanswered = store:pending(store:pending().id)
+assert(unanswered.term == "unanswered" and store:resolve(unanswered.id, "Now resolved."))
 store.db:close()
 
 local other = Store.open(path, {book = string.rep("b", 64), title = seed.title, author = seed.author, entries = {}})
 assert(select(2, other:lookup("case")) == nil and not other:pending())
+assert(#other:entries() == 0)
 other.db:close()
 store = Store.open(path, seed)
 local queued = store:pending()
@@ -130,6 +144,10 @@ end
 replaceBook("abc")
 local plugin, dict = openReader()
 assert(plugin.store and dict.onLookupWord ~= native and dict.button)
+local reader_menu = {}
+plugin:addToMainMenu(reader_menu)
+assert(reader_menu.bookglossary.text == "Book Glossary" and reader_menu.bookglossary.sorting_hint == "search")
+assert(reader_menu.bookglossary_retry.callback)
 assert(select(2, plugin.store:lookup("Chat")) == "A bar.")
 plugin.store:enqueue("pending", "Original edition context", false)
 plugin:onReaderReady()

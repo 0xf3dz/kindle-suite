@@ -25,7 +25,7 @@ Configure feeds, budgets, and timezone in `kindle-brief/sources.yaml` and SMTP c
 
 ## Book Glossary
 
-Builds an edition-locked, spoiler-aware offline glossary (`book.epub.glossary.json`) alongside an EPUB and deploys both to a Kindle running KOReader via SSH. An optional self-hosted HTTP service (`POST /define`) handles live lookups over Wi-Fi and caches answers in SQLite on both the Kindle and server.
+Builds an edition-locked, spoiler-aware offline glossary (`book.epub.glossary.json`) alongside an EPUB and deploys both to a Kindle running KOReader via SSH. An optional self-hosted HTTP service (`POST /define`) handles live lookups over Wi-Fi and caches answers in SQLite on both the Kindle and server. While reading, open the top menu → Search → **Book Glossary** to browse A–Z, categories, saved definitions, search terms/aliases/definitions offline, or jump to Vocabulary Builder when enabled.
 
 ```sh
 python3 -m glossary install                        # install KOReader plugin over SSH

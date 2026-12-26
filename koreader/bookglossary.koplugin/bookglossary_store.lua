@@ -76,6 +76,39 @@ function Store:lookup(word)
     return term
 end
 
+-- One row per headword. A successful refresh replaces the displayed definition,
+-- not the seed's category or aliases. Exclude unanswered requests.
+function Store:entries()
+    local stmt = self.db:prepare([[SELECT term, definition FROM glossary
+        WHERE book = ? AND definition IS NOT NULL]])
+    stmt:bind(self.book)
+    local saved = {}
+    while true do
+        local row = stmt:step()
+        if not row then break end
+        saved[row[1]] = row[2]
+    end
+    stmt:close()
+
+    local entries = {}
+    for term, entry in pairs(self.index) do
+        if entry.term == term then
+            if saved[term] then
+                entries[#entries + 1] = {term = term, aliases = entry.aliases, category = entry.category,
+                    definition = saved[term], saved = true}
+                saved[term] = nil
+            else
+                entries[#entries + 1] = entry
+            end
+        end
+    end
+    for term, definition in pairs(saved) do
+        entries[#entries + 1] = {term = term, aliases = {}, category = "Saved definition",
+            definition = definition, saved = true}
+    end
+    return entries
+end
+
 function Store:enqueue(term, context, refresh)
     if refresh then
         -- A fresh id supersedes any in-flight reply for the previous context.
