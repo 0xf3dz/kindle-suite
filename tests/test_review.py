@@ -355,6 +355,43 @@ class Review(unittest.TestCase):
                 head = git('mktree', data=f'120000 blob {oid}\tlink\n')
                 with self.assertRaises(ValueError):
                     build_review_payload(base, head, 'DIFF')
+        # Verify the actual checks.yml Docker staging step stages regular blobs and rejects symlinked build inputs.
+        import yaml
+        wf = yaml.safe_load((Path(__file__).resolve().parents[1] / '.github/workflows/checks.yml').read_text())
+        stage_step = next(s for s in wf['jobs']['suite']['steps'] if s.get('name') == 'Stage minimal Docker build context')
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir, out_ok, out_bad = Path(tmp) / 'repo', Path(tmp) / 'ok', Path(tmp) / 'bad'
+            repo_dir.mkdir()
+            subprocess.run(['git', 'init', '-q', str(repo_dir)], check=True)
+            subprocess.run(['git', '-C', str(repo_dir), 'config', 'user.name', 'Test'], check=True)
+            subprocess.run(['git', '-C', str(repo_dir), 'config', 'user.email', 'test@example.org'], check=True)
+            (repo_dir / 'scripts').mkdir()
+            (repo_dir / 'kindle-brief').mkdir()
+            (repo_dir / 'scripts/checks.Dockerfile').write_text('FROM scratch\n')
+            (repo_dir / 'kindle-brief/pyproject.toml').write_text('[project]\nname="x"\n')
+            (repo_dir / 'kindle-brief/uv.lock').write_text('version = 1\n')
+            subprocess.run(['git', '-C', str(repo_dir), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(repo_dir), 'commit', '-q', '-m', 'regular'], check=True)
+            res_ok = subprocess.run(
+                ['sh', '-ec', stage_step['run']],
+                cwd=repo_dir, env={**os.environ, 'CHECKS_CTX_DIR': str(out_ok)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertEqual((out_ok / 'kindle-brief/pyproject.toml').read_text(), '[project]\nname="x"\n')
+            # Replace pyproject.toml with a symlink to /etc/passwd: staging must fail closed before Buildx.
+            (repo_dir / 'kindle-brief/pyproject.toml').unlink()
+            (repo_dir / 'kindle-brief/pyproject.toml').symlink_to('/etc/passwd')
+            subprocess.run(['git', '-C', str(repo_dir), 'add', 'kindle-brief/pyproject.toml'], check=True)
+            subprocess.run(['git', '-C', str(repo_dir), 'commit', '-q', '-m', 'symlink'], check=True)
+            res_bad = subprocess.run(
+                ['sh', '-ec', stage_step['run']],
+                cwd=repo_dir, env={**os.environ, 'CHECKS_CTX_DIR': str(out_bad)},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn('non-regular', res_bad.stderr)
+            self.assertFalse((out_bad / 'kindle-brief/pyproject.toml').exists())
 
     def test_worker_payload_includes_proposed_files(self):
         with tempfile.TemporaryDirectory() as tmp:
