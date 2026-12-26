@@ -111,6 +111,8 @@ class Suite(unittest.TestCase):
     def test_health_report_rejects_missing_state_path_nesting(self):
         for state, health, expected in [
             ('state.json', 'state.json/health.json', '--health-out conflicts'),
+            ('state.json', 'STATE.JSON', '--health-out conflicts'),
+            ('state.json', 'STATE.JSON/health.json', '--health-out conflicts'),
             ('history/state.json', 'history', '--health-out conflicts'),
             ('state.json', 'state.json/../health.json', ".."),
         ]:
@@ -125,7 +127,20 @@ class Suite(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(expected, result.stderr)
                 self.assertFalse((folder / state).exists())
+                self.assertFalse((folder / health).exists())
                 self.assertFalse((folder / 'health.json').exists())
+        # Dangling default out/ symlink ancestor (--health-out data when out -> data/books) must leave data absent.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'sources.yaml').write_text('sections: [invalid: yaml: :\n')
+            (folder / 'out').symlink_to('data/books')
+            res = subprocess.run(
+                ['kindle-brief', 'build', '--dry-run', '--health-out', 'data'],
+                cwd=folder, capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('--health-out conflicts', res.stderr)
+            self.assertFalse((folder / 'data').exists())
         # Missing-state bind-mount alias (distinct paths sharing directory inode) must be rejected before mkdir/write.
         from brief.cli import _run_build, _stat_id
         with tempfile.TemporaryDirectory() as tmp:

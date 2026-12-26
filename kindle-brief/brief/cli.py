@@ -57,7 +57,8 @@ def _same_or_nested_alias(path_a: Path, path_b: Path) -> bool:
     anc_b = _ancestor_identity_tail(path_b)
     if anc_a is None or anc_b is None or anc_a[0] != anc_b[0]:
         return False
-    ta, tb = anc_a[1], anc_b[1]
+    ta = tuple(part.casefold() for part in anc_a[1])
+    tb = tuple(part.casefold() for part in anc_b[1])
     return ta[:len(tb)] == tb or tb[:len(ta)] == ta
 
 
@@ -193,11 +194,9 @@ def _ensure_distinct_health_path(
         raise ValueError(f"--health-out must not target an EPUB file: {health_out}")
     extra_protected: list[Path] = []
     if reserve_default_out:
-        out_abs = Path(os.path.abspath("out"))
-        out_res = Path("out").resolve()
-        for out_dir in (out_abs, out_res):
-            if any(h == out_dir or out_dir in h.parents for h in health_variants):
-                raise ValueError(f"--health-out must not write inside default output directory: {health_out}")
+        out_path = Path("out")
+        extra_protected.append(out_path)
+        out_res = out_path.resolve()
         if out_res.is_dir():
             for existing_epub in out_res.glob("*.epub"):
                 extra_protected.append(existing_epub)
