@@ -18,6 +18,12 @@ from scripts.review_worker import (
     needs_workflow_clearance,
     review_pr,
 )
+from scripts.revision_worker import (
+    agy_revision_settings,
+    has_trusted_changes,
+    revise_pr,
+    validate_worktree_changes,
+)
 from scripts.submit import require_text, require_workflow_clearance, snapshot, tested_push
 
 
@@ -62,7 +68,7 @@ class Review(unittest.TestCase):
 
     def test_workflow_push_needs_current_clearance(self):
         for name in ('.github/workflows/new.yml', 'scripts/checks.Dockerfile', 'scripts/submit.py',
-                     'scripts/publish.py', 'scripts/review_worker.py',
+                     'scripts/publish.py', 'scripts/review_worker.py', 'scripts/revision_worker.py',
                      'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock'):
             paths = f'app.py\0{name}\0'.encode()
             for previous in ('', 'old'):
@@ -281,3 +287,49 @@ class Review(unittest.TestCase):
             self.assertIn('DIFF_BODY', mock_out.call_args_list[1].args[2])
             self.assertIn('--settings', mock_out.call_args_list[1].args)
             self.assertIn(AGY_DENY_SETTINGS, mock_out.call_args_list[1].args)
+
+    def test_revision_worker_escalates_trusted_paths_and_retry_limit(self):
+        repo = 'owner/project'
+        pr = {'number': 12, 'state': 'open', 'base': {'ref': 'main', 'sha': 'b'},
+              'head': {'ref': 'fix/demo', 'repo': {'full_name': repo}, 'sha': 'h1'}}
+        review = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'h1',
+                  'state': 'CHANGES_REQUESTED', 'body': 'Fix bug.'}
+        self.assertTrue(has_trusted_changes(b'scripts/revision_worker.py\0'))
+        state = {}
+        with (patch('scripts.revision_worker.gh_api', return_value=[[review]]),
+              patch('scripts.revision_worker.run'),
+              patch('scripts.revision_worker.subprocess.check_output', return_value=b'scripts/submit.py\0'),
+              patch('scripts.revision_worker.post_comment') as comment,
+              patch('scripts.revision_worker.run_revision_agent') as agent):
+            self.assertTrue(revise_pr(repo, pr, 'tok', state, max_attempts=2))
+            agent.assert_not_called()
+            comment.assert_called_once()
+            self.assertIn('@owner', comment.call_args.args[2])
+            self.assertTrue(state['12']['escalated'])
+
+        state_limit = {'12': {'attempts': 2, 'last_head': 'h0', 'escalated': False}}
+        with (patch('scripts.revision_worker.gh_api', return_value=[[review]]),
+              patch('scripts.revision_worker.run'),
+              patch('scripts.revision_worker.subprocess.check_output',
+                    side_effect=[b'app.py\0', b'1\t0\tapp.py\0']),
+              patch('scripts.revision_worker.post_comment') as comment,
+              patch('scripts.revision_worker.run_revision_agent') as agent):
+            self.assertTrue(revise_pr(repo, pr, 'tok', state_limit, max_attempts=2))
+            agent.assert_not_called()
+            comment.assert_called_once()
+            self.assertIn('limit (2) reached', comment.call_args.args[2])
+            self.assertTrue(state_limit['12']['escalated'])
+
+    def test_revision_worker_rejects_trusted_or_binary_edits(self):
+        settings = json.loads(agy_revision_settings('/tmp/work'))
+        self.assertIn('command(*)', settings['permissions']['deny'])
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            (Path(tmp) / 'scripts').mkdir()
+            (Path(tmp) / 'scripts/submit.py').write_text('hacked\n')
+            with self.assertRaisesRegex(ValueError, 'trusted path'):
+                validate_worktree_changes(tmp)
+            (Path(tmp) / 'scripts/submit.py').unlink()
+            (Path(tmp) / 'bin.dat').write_bytes(b'\0binary')
+            with self.assertRaisesRegex(ValueError, 'binary'):
+                validate_worktree_changes(tmp)

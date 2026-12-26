@@ -29,8 +29,8 @@ gh variable set COLD_REVIEW_PUBLIC_KEY < .git/cold-review.pub
 2. Commit the change. Keep the working tree clean.
 3. Run `git submit` to validate, push the branch and open the pull request.
 4. Wait for `Suite E2E` (GitHub Actions) and `Cold review` (Hetzner VPS worker) on the pull request.
-5. If the reviewer requests changes, stop. Send the owner the pull request link and the reason in chat.
-   Wait for the owner's decision before you edit, resubmit or close the pull request.
+5. If the reviewer requests changes, the Hetzner revision worker (`scripts/revision_worker.py`, via `kindle-suite-revise.timer`) automatically attempts up to 2 bounded revisions in an isolated worktree (only for non-trusted paths, verified with offline Docker E2E before pushing) so the cold reviewer re-evaluates the updated commit.
+   If the PR touches trusted/workflow files or remains blocked after the retry limit, the worker escalates to `@0xf3dz` on the PR and stops until the owner decides whether to revise or close.
 6. Merge only after both checks pass. GitHub deletes the temporary branch.
 
 On rejection, the GitHub review tags the repository owner. GitHub notification preferences control email delivery.
@@ -61,7 +61,7 @@ gh run watch RUN_ID --exit-status
 
 The owner must inspect changes to these files before clearance:
 - `.github/workflows/`
-- `scripts/submit.py`, `scripts/publish.py` and `scripts/review_worker.py`
+- `scripts/submit.py`, `scripts/publish.py`, `scripts/review_worker.py` and `scripts/revision_worker.py`
 - `scripts/checks.Dockerfile`
 - `kindle-brief/pyproject.toml` and `kindle-brief/uv.lock`
 Only the owner may grant clearance with `git config --local suite.workflowClearance "$(git rev-parse HEAD)"`.
