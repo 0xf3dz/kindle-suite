@@ -37,7 +37,8 @@ TRUSTED_PATHS = (
 
 def require_workflow_clearance(paths, approved, head):
     for path in paths.decode().split('\0'):
-        if (path.startswith('.github/workflows/') or path in TRUSTED_PATHS) and approved != head:
+        if (path.startswith('.github/workflows/') or path == 'ops' or path.startswith('ops/')
+                or path in TRUSTED_PATHS) and approved != head:
             raise SystemExit(f'Owner clearance required before push: {path}')
 
 

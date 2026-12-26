@@ -133,7 +133,7 @@ def review_diff(base, head):
 
 def needs_workflow_clearance(paths):
     return any(
-        path.startswith('.github/workflows/') or path in TRUSTED_PATHS
+        path.startswith('.github/workflows/') or path == 'ops' or path.startswith('ops/') or path in TRUSTED_PATHS
         for path in paths.decode('utf-8', errors='replace').split('\0') if path
     )
 
