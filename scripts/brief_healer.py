@@ -1325,6 +1325,18 @@ def apply_feed_url_updates_to_bytes(yaml_bytes, updates_map, *, yaml_updater=Non
     raise ValueError('Cannot apply feed_url_updates without YAML parser.')
 
 
+def _text_has_credentialed_url(text):
+    for match in URL_TOKEN_RE.finditer(text):
+        raw = match.group(1) or match.group(2) or match.group(3)
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            continue
+        if parsed.username is not None or parsed.password is not None or has_sensitive_query_params(parsed.query):
+            return True
+    return False
+
+
 def validate_config_invariants(base_cfg, new_cfg, targeted_keys, replacements, feed_url_updates=()):
     explicit_urls = _validate_feed_url_updates(feed_url_updates)
     if new_cfg.get('global') != base_cfg.get('global'):
@@ -1431,6 +1443,17 @@ def validate_config_invariants(base_cfg, new_cfg, targeted_keys, replacements, f
         expected_order = [rep_map.get(k, k) for k in (old_sec.get('feed_order') or [])]
         if (new_sections[sec_id].get('feed_order') or []) != expected_order:
             raise ValueError(f'Proposed fix reordered feeds in section: {sec_id}')
+    for feed_key, feed_info in new_feeds.items():
+        try:
+            parsed_feed = urlsplit(feed_info['url'])
+        except ValueError:
+            raise ValueError(f'Invalid feed URL in candidate config: {redact_display_label(feed_key, 60)}') from None
+        if (parsed_feed.username is not None or parsed_feed.password is not None
+                or has_sensitive_query_params(parsed_feed.query)):
+            raise ValueError(
+                'Refusing automated publication: sources.yaml contains credentialed or tokenized feed URL '
+                f'({redact_display_label(feed_key, 60)}).'
+            )
     resolved_targets = []
     for key in targeted_keys:
         if not any(key.startswith(prefix) for prefix in VALID_TARGET_PREFIXES):
@@ -1919,9 +1942,13 @@ def apply_structured_edits(baseline, edits, feed_url_updates=(), *, yaml_updater
             if b'\0' in data:
                 raise ValueError(f'Healer wrote binary content: {rel}')
             try:
-                data.decode('utf-8')
+                decoded_text = data.decode('utf-8')
             except UnicodeDecodeError as exc:
                 raise ValueError(f'Healer wrote non-UTF-8 content: {rel}') from exc
+            if rel == 'kindle-brief/sources.yaml' and _text_has_credentialed_url(decoded_text):
+                raise ValueError(
+                    f'Refusing automated publication: modified file contains credentialed or tokenized URL ({rel}).'
+                )
             total_bytes += len(data)
             if total_bytes > MAX_PAYLOAD_BYTES:
                 raise ValueError('Healer edits exceed maximum allowed size.')

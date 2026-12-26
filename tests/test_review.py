@@ -909,6 +909,42 @@ class Review(unittest.TestCase):
         self.assertIn('https://fixed.example/rss.xml', new_yaml_txt)
         self.assertNotIn('secret-sub', new_yaml_txt)
         self.assertNotIn('OPAQUE99', new_yaml_txt)
+        # Modifying a public feed beside an unrelated private credentialed/tokenized feed fails closed before push.
+        priv_yaml = {
+            'kindle-brief/sources.yaml': (
+                'title: Brief\nsections:\n'
+                '  - id: "local"\n    title: "Local"\n    mode: "lead"\n'
+                '    feeds:\n'
+                '      - name: "Public"\n        url: "https://pub.test/old.xml"\n'
+                '      - name: "Private"\n        url: "https://u:PRIVATEPASS@priv.test/rss?token=PRIVATETOK"\n'
+            ).encode('utf-8'),
+        }
+        with self.assertRaisesRegex(ValueError, 'credentialed or tokenized URL'):
+            healer_apply_edits(
+                priv_yaml, [],
+                feed_url_updates=[{'key': 'feed:local:Public', 'url': 'https://pub.test/new.xml'}],
+            )
+        priv_state = {'last_timestamp': '2026-12-25T19:00:00Z', 'streaks': {'feed:local:Public': 1}, 'cooldowns': {}}
+        priv_health = {'timestamp': '2026-12-26T19:00:00Z', 'ok': True,
+                       'failures': [{'key': 'feed:local:Public', 'kind': 'feed', 'source': 'Public',
+                                     'section': 'local', 'error_class': 'HTTPStatusError', 'status_code': 404}]}
+        priv_plan = {'fixable': True, 'summary': 'Update Public URL', 'pr_title': 'fix(brief): public',
+                     'replacements': [], 'edits': [],
+                     'feed_url_updates': [{'key': 'feed:local:Public', 'url': 'https://pub.test/new.xml'}]}
+        with (hp('gh_api', return_value=[]),
+              hp('fetch_origin_main', return_value='base_sha'),
+              hp('load_tree_blobs', return_value=priv_yaml),
+              hp('run_healer_agent', return_value=priv_plan),
+              hp('build_docker_image', return_value='img'),
+              hp('update_feed_urls_offline',
+                 side_effect=lambda img, ref, raw, umap: raw.replace(b'old.xml', b'new.xml')),
+              hp('notify_owner', return_value=True) as mock_priv_alert,
+              hp('run') as mock_priv_run):
+            self.assertTrue(heal_from_health('owner/project', priv_health, 'tok', priv_state, now=1766776510))
+            self.assertFalse(any(c.args[:2] == ('git', 'push') for c in mock_priv_run.call_args_list))
+            alert_out = mock_priv_alert.call_args.args[1] + ' ' + mock_priv_alert.call_args.args[2]
+            self.assertNotIn('PRIVATEPASS', alert_out)
+            self.assertNotIn('PRIVATETOK', alert_out)
 
     def test_brief_healer_target_recovery_invariants_and_pending_pr_retry(self):
         base_cfg = {
