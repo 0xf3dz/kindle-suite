@@ -14,7 +14,13 @@ from pathlib import Path
 
 RECIPE = 'scripts/checks.Dockerfile'
 BUILD_INPUTS = (RECIPE, 'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock')
-TRUSTED_PATHS = (*BUILD_INPUTS, 'scripts/submit.py', 'scripts/publish.py', 'scripts/review_worker.py')
+TRUSTED_PATHS = (
+    *BUILD_INPUTS,
+    'scripts/submit.py',
+    'scripts/publish.py',
+    'scripts/review_worker.py',
+    'scripts/revision_worker.py',
+)
 MAX_PAYLOAD_BYTES = 250000
 DEFAULT_MODEL = 'openai-codex/gpt-6.3-astra'
 AGY_DENY_SETTINGS = json.dumps({

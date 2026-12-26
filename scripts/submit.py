@@ -27,7 +27,13 @@ def require_text(stats):
 
 RECIPE = 'scripts/checks.Dockerfile'
 BUILD_INPUTS = (RECIPE, 'kindle-brief/pyproject.toml', 'kindle-brief/uv.lock')
-TRUSTED_PATHS = (*BUILD_INPUTS, 'scripts/submit.py', 'scripts/publish.py', 'scripts/review_worker.py')
+TRUSTED_PATHS = (
+    *BUILD_INPUTS,
+    'scripts/submit.py',
+    'scripts/publish.py',
+    'scripts/review_worker.py',
+    'scripts/revision_worker.py',
+)
 
 
 def require_workflow_clearance(paths, approved, head):
