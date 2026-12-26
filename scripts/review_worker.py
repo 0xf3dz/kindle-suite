@@ -263,26 +263,38 @@ def parse_review_json(raw):
     return {'decision': review['decision'], 'reason': review['reason'].strip()}
 
 
+def parse_agy_stream_json(raw):
+    for line in reversed(raw.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get('event') == 'result' and isinstance(obj.get('result'), dict):
+            res = obj['result']
+            if res.get('status') != 'SUCCESS':
+                raise RuntimeError('agy review failed.')
+            return parse_review_json(json.dumps(res))
+    raise RuntimeError('Missing result event in agy stream-json output.')
+
+
 def run_agy_review(prompt, payload, schema, env, model_spec):
     model = model_spec.split(':', 1)[1].strip() if ':' in model_spec else ''
-    prefix = prompt + ' Do not use any tools.\n\n'
-    text = prefix + payload
-    if len(text.encode('utf-8')) > 110000:
-        without_files = payload.split('\n=== PROPOSED FILE:', 1)[0]
-        text = prefix + without_files
-        if len(text.encode('utf-8')) > 110000:
-            diff_only = without_files.rsplit('\n=== PRIOR COLD REVIEWS ON THIS PR ===', 1)[0]
-            text = prefix + diff_only
-            if len(text.encode('utf-8')) > 110000:
-                raise RuntimeError('Review diff exceeds agy command-line limit.')
-    args = ['agy', '-p', text, '--no-server', '--disable-slash-commands',
+    stdin_msg = json.dumps({
+        'event': 'user',
+        'message': {'content': prompt + ' Do not use any tools.\n\n' + payload},
+    }) + '\n'
+    args = ['agy', '--no-server', '--disable-slash-commands',
             '--settings', AGY_DENY_SETTINGS, '--print-timeout', '240s',
-            '--output-format', 'json', '--json-schema', json.dumps(schema)]
+            '--input-format', 'stream-json', '--output-format', 'stream-json',
+            '--json-schema', json.dumps(schema), '-p', '']
     if model:
         args.extend(['--model', model])
     with tempfile.TemporaryDirectory() as directory:
-        raw = output(*args, cwd=directory, env=env, timeout=270)
-    return parse_review_json(raw)
+        raw = output(*args, cwd=directory, env=env, input=stdin_msg, timeout=270)
+    return parse_agy_stream_json(raw)
 
 
 def cold_review(payload, models=None):
