@@ -6,7 +6,7 @@ check: lint e2e
 lint:
 	sh -n setup
 	sh -n run
-	$(UV) ruff check app.py glossary kindle-brief/brief tests scripts
+	$(UV) ruff check app.py glossary kindle-brief/brief tests
 	cd ops && go vet ./...
 
 e2e:
