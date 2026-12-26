@@ -104,13 +104,21 @@ HEALER_SCHEMA = _obj_schema({
         {'old_key': {'type': 'string'}, 'new_key': {'type': 'string'}}, ['old_key', 'new_key'])},
     'feed_url_updates': {'type': 'array', 'items': _obj_schema(
         {'key': {'type': 'string'}, 'url': {'type': 'string'}}, ['key', 'url'])},
+    'sources_updates': _obj_schema({
+        'weather_provider': {'type': 'string', 'enum': ['', 'bom', 'open-meteo']},
+        'feed_options': {'type': 'array', 'items': _obj_schema({
+            'key': {'type': 'string'},
+            'field': {'type': 'string', 'enum': ['url_contains', 'max_age_hours', 'stop_before_heading', 'max_items']},
+            'value': {'type': 'string'},
+        }, ['key', 'field', 'value'])},
+    }, ['weather_provider', 'feed_options']),
     'edits': {'type': 'array', 'items': _obj_schema({
         'path': {'type': 'string'},
         'action': {'type': 'string', 'enum': ['replace', 'write', 'delete']},
         'old_text': {'type': 'string'},
         'new_text': {'type': 'string'},
     }, ['path', 'action', 'old_text', 'new_text'])},
-}, ['fixable', 'summary', 'pr_title', 'replacements', 'feed_url_updates', 'edits'])
+}, ['fixable', 'summary', 'pr_title', 'replacements', 'feed_url_updates', 'sources_updates', 'edits'])
 
 EXTRACT_CONFIG_SCRIPT = """import json
 from pathlib import Path
@@ -189,29 +197,69 @@ UPDATE_FEED_URLS_SCRIPT = """import json
 from pathlib import Path
 import yaml
 
-updates = json.loads(Path("/suite/__healer_url_updates.json").read_text(encoding="utf-8"))
+raw_spec = json.loads(Path("/suite/__healer_url_updates.json").read_text(encoding="utf-8"))
+if isinstance(raw_spec, dict) and "feed_url_updates" in raw_spec:
+    spec = raw_spec
+else:
+    spec = {"replacements": [], "feed_url_updates": raw_spec, "weather_provider": "", "feed_options": []}
 path = Path("sources.yaml")
 data = yaml.safe_load(path.read_text(encoding="utf-8"))
 if not isinstance(data, dict) or not isinstance(data.get("sections"), list):
     raise ValueError("Invalid sources.yaml structure")
-applied = set()
-for sec in data["sections"]:
-    if not isinstance(sec, dict):
-        continue
-    sec_id = str(sec.get("id", ""))
-    feeds = sec.get("feeds")
-    if not isinstance(feeds, list):
-        continue
-    for feed in feeds:
-        if not isinstance(feed, dict):
+
+
+def find_feed(target_key):
+    for sec in data["sections"]:
+        if not isinstance(sec, dict):
             continue
-        key = f"feed:{sec_id}:{feed.get('name', '')}"
-        if key in updates:
-            feed["url"] = updates[key]
-            applied.add(key)
-missing = sorted(set(updates) - applied)
-if missing:
-    raise ValueError(f"Unknown feed key in feed_url_updates: {missing[0]}")
+        sec_id = str(sec.get("id", ""))
+        feeds = sec.get("feeds")
+        if not isinstance(feeds, list):
+            continue
+        for feed in feeds:
+            if isinstance(feed, dict) and f"feed:{sec_id}:{feed.get('name', '')}" == target_key:
+                return feed
+    return None
+
+
+weather_provider = spec.get("weather_provider") or ""
+if weather_provider:
+    weather = data.get("weather")
+    if not isinstance(weather, dict):
+        raise ValueError("Missing weather section in sources.yaml")
+    weather["provider"] = weather_provider
+
+for pair in spec.get("replacements") or []:
+    old_key = pair["old_key"]
+    new_key = pair["new_key"]
+    old_parts = old_key.split(":", 2)
+    new_parts = new_key.split(":", 2)
+    if len(old_parts) != 3 or len(new_parts) != 3 or old_parts[1] != new_parts[1]:
+        raise ValueError(f"Invalid replacement mapping: {old_key} -> {new_key}")
+    existing_old = find_feed(old_key)
+    existing_new = find_feed(new_key)
+    if existing_old is not None and existing_new is not None:
+        raise ValueError(f"Replacement target already exists: {new_key}")
+    if existing_old is not None:
+        existing_old["name"] = new_parts[2]
+    elif existing_new is None:
+        raise ValueError(f"Unknown feed key in replacements: {old_key}")
+
+for key, url in (spec.get("feed_url_updates") or {}).items():
+    feed = find_feed(key)
+    if feed is None:
+        raise ValueError(f"Unknown feed key in feed_url_updates: {key}")
+    feed["url"] = url
+
+for opt in spec.get("feed_options") or []:
+    feed = find_feed(opt["key"])
+    if feed is None:
+        raise ValueError(f"Unknown feed key in feed_options: {opt['key']}")
+    if opt["value"] is None:
+        feed.pop(opt["field"], None)
+    else:
+        feed[opt["field"]] = opt["value"]
+
 print(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), end="")
 """
 
@@ -757,6 +805,23 @@ def redact_sensitive_urls(text):
     return URL_TOKEN_RE.sub(_clean, text)
 
 
+def redact_credentialed_urls(text):
+    """Redact only URLs carrying embedded credentials, sensitive query keys, or invalid syntax."""
+    def _clean(match):
+        quote = '"' if match.group(1) is not None else ("'" if match.group(2) is not None else '')
+        raw = match.group(1) or match.group(2) or match.group(3)
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return f'{quote}<redacted-url>{quote}'
+        if (parsed.username is not None or parsed.password is not None
+                or has_sensitive_query_params(parsed.query)):
+            return f'{quote}{_redact_single_url(raw)}{quote}'
+        return match.group(0)
+
+    return URL_TOKEN_RE.sub(_clean, text)
+
+
 def _run_with_wall_deadline(fn, total_timeout, abort_cbs, label):
     result = {}
     done = threading.Event()
@@ -1220,22 +1285,80 @@ def _origin_tuple(url):
     return (parsed.scheme.lower(), (parsed.hostname or '').lower(), port)
 
 
-def _check_origin_change_reuse(old_url, new_url):
-    if _origin_tuple(old_url) == _origin_tuple(new_url):
-        return
-    old_p = urlsplit(old_url)
-    new_p = urlsplit(new_url)
-    old_path = old_p.path.rstrip('/')
-    new_path = new_p.path.rstrip('/')
-    if old_path and old_path == new_path:
-        raise ValueError('Origin change reused protected path from baseline URL.')
-    if old_p.query and new_p.query:
-        if old_p.query == new_p.query:
-            raise ValueError('Origin change reused protected query from baseline URL.')
-        old_vals = {v for _, v in parse_qsl(old_p.query, keep_blank_values=True) if len(v) >= 4}
-        new_vals = {v for _, v in parse_qsl(new_p.query, keep_blank_values=True) if len(v) >= 4}
-        if old_vals & new_vals:
-            raise ValueError('Origin change reused protected query value from baseline URL.')
+def _validate_feed_key(raw_key, label):
+    if not isinstance(raw_key, str):
+        raise ValueError(f'{label} must be a string.')
+    key = raw_key.strip()
+    parts = key.split(':', 2)
+    if (len(parts) != 3 or parts[0] != 'feed' or not parts[1] or not parts[2]
+            or '<redacted' in key or any(ch in key for ch in ('\0', '\r', '\n'))):
+        raise ValueError(f'{label} must be a feed:<section>:<name> key: {redact_display_label(key, 80)}')
+    return key
+
+
+def _validate_replacements_list(replacements):
+    if not isinstance(replacements, (list, tuple)) or len(replacements) > MAX_EDITS:
+        raise ValueError('Invalid replacements list.')
+    validated = []
+    seen_old = set()
+    seen_new = set()
+    for pair in replacements:
+        if (not isinstance(pair, dict) or not isinstance(pair.get('old_key'), str)
+                or not isinstance(pair.get('new_key'), str)):
+            raise ValueError('Invalid replacement entry.')
+        old_key = _validate_feed_key(pair['old_key'], 'replacements.old_key')
+        new_key = _validate_feed_key(pair['new_key'], 'replacements.new_key')
+        if old_key == new_key:
+            raise ValueError(f'Replacement old_key and new_key must differ: {old_key}')
+        if old_key.split(':', 2)[1] != new_key.split(':', 2)[1]:
+            raise ValueError(f'Replacement must stay within the same section: {old_key} -> {new_key}')
+        if old_key in seen_old or new_key in seen_new:
+            raise ValueError(f'Duplicate replacement mapping: {old_key} -> {new_key}')
+        seen_old.add(old_key)
+        seen_new.add(new_key)
+        validated.append({'old_key': old_key, 'new_key': new_key})
+    return validated
+
+
+def _validate_sources_updates(sources_updates):
+    if sources_updates is None:
+        return {'weather_provider': '', 'feed_options': []}
+    if not isinstance(sources_updates, dict):
+        raise ValueError('Invalid sources_updates object.')
+    weather_provider = sources_updates.get('weather_provider', '')
+    if not isinstance(weather_provider, str) or weather_provider not in ('', 'bom', 'open-meteo'):
+        raise ValueError(f'Invalid sources_updates.weather_provider: {weather_provider!r}')
+    raw_opts = sources_updates.get('feed_options', [])
+    if not isinstance(raw_opts, (list, tuple)) or len(raw_opts) > MAX_EDITS:
+        raise ValueError('Invalid sources_updates.feed_options list.')
+    validated_opts = []
+    seen = set()
+    allowed_fields = ('url_contains', 'max_age_hours', 'stop_before_heading', 'max_items')
+    for opt in raw_opts:
+        if (not isinstance(opt, dict) or not isinstance(opt.get('key'), str)
+                or not isinstance(opt.get('field'), str) or not isinstance(opt.get('value'), str)):
+            raise ValueError('Invalid sources_updates.feed_options entry.')
+        key = _validate_feed_key(opt['key'], 'feed_options.key')
+        field = opt['field']
+        if field not in allowed_fields:
+            raise ValueError(f'Unsupported feed_options field: {field}')
+        if (key, field) in seen:
+            raise ValueError(f'Duplicate feed_options entry for {key}.{field}')
+        seen.add((key, field))
+        raw_val = opt['value']
+        if any(ch in raw_val for ch in ('\0', '\r', '\n')) or '<redacted' in raw_val:
+            raise ValueError(f'Invalid feed_options value for {key}.{field}')
+        stripped = raw_val.strip()
+        if not stripped:
+            parsed_val = None
+        elif field in ('max_age_hours', 'max_items'):
+            if not re.fullmatch(r'[1-9][0-9]*', stripped):
+                raise ValueError(f'feed_options {field} must be a positive integer for {key}')
+            parsed_val = int(stripped)
+        else:
+            parsed_val = raw_val
+        validated_opts.append({'key': key, 'field': field, 'value': parsed_val})
+    return {'weather_provider': weather_provider, 'feed_options': validated_opts}
 
 
 def _validate_feed_url_updates(feed_url_updates):
@@ -1246,11 +1369,8 @@ def _validate_feed_url_updates(feed_url_updates):
         if (not isinstance(entry, dict) or not isinstance(entry.get('key'), str)
                 or not isinstance(entry.get('url'), str)):
             raise ValueError('Invalid feed_url_updates entry.')
-        key = entry['key'].strip()
+        key = _validate_feed_key(entry['key'], 'feed_url_updates.key')
         url = entry['url'].strip()
-        parts = key.split(':', 2)
-        if len(parts) != 3 or parts[0] != 'feed' or not parts[1] or not parts[2] or '<redacted' in key:
-            raise ValueError(f'feed_url_updates key must be a feed:<section>:<name> key: {redact_display_label(key, 80)}')
         if key in explicit:
             raise ValueError(f'Duplicate feed_url_updates entry for {key}')
         if not url or any(ch in url for ch in ('\0', '\r', '\n')) or '<redacted' in url:
@@ -1267,14 +1387,31 @@ def _validate_feed_url_updates(feed_url_updates):
     return explicit
 
 
+def _normalize_sources_spec(updates_or_spec):
+    if isinstance(updates_or_spec, dict) and 'feed_url_updates' in updates_or_spec:
+        return {
+            'replacements': list(updates_or_spec.get('replacements') or []),
+            'feed_url_updates': dict(updates_or_spec.get('feed_url_updates') or {}),
+            'weather_provider': str(updates_or_spec.get('weather_provider') or ''),
+            'feed_options': list(updates_or_spec.get('feed_options') or []),
+        }
+    return {
+        'replacements': [],
+        'feed_url_updates': dict(updates_or_spec or {}),
+        'weather_provider': '',
+        'feed_options': [],
+    }
+
+
 def update_feed_urls_offline(image, base_ref, yaml_bytes, updates_map):
+    spec = _normalize_sources_spec(updates_map)
     with tempfile.TemporaryFile() as archive:
         snapshot(
             base_ref,
             archive,
             extra_files={
                 'kindle-brief/sources.yaml': yaml_bytes,
-                '__healer_url_updates.json': json.dumps(updates_map).encode('utf-8'),
+                '__healer_url_updates.json': json.dumps(spec).encode('utf-8'),
                 '__healer_update_urls.py': UPDATE_FEED_URLS_SCRIPT.encode('utf-8'),
             },
         )
@@ -1293,8 +1430,9 @@ def apply_feed_url_updates_to_bytes(yaml_bytes, updates_map, *, yaml_updater=Non
         yaml_text = yaml_bytes.decode('utf-8')
     except UnicodeDecodeError as exc:
         raise ValueError('Cannot edit non-UTF-8 sources.yaml.') from exc
+    spec = _normalize_sources_spec(updates_map)
     if yaml_updater is not None:
-        return yaml_updater(yaml_bytes, updates_map)
+        return yaml_updater(yaml_bytes, spec)
     try:
         import yaml
     except ImportError:
@@ -1306,23 +1444,50 @@ def apply_feed_url_updates_to_bytes(yaml_bytes, updates_map, *, yaml_updater=Non
             raise ValueError('Malformed YAML in candidate sources.yaml.') from exc
         if not isinstance(data, dict) or not isinstance(data.get('sections'), list):
             raise ValueError('Invalid sources.yaml structure.')
-        applied = set()
-        for sec in data['sections']:
-            if not isinstance(sec, dict):
-                continue
-            sec_id = str(sec.get('id', ''))
-            for feed in (sec.get('feeds') or []):
-                if not isinstance(feed, dict):
+
+        def find_feed(target_key):
+            for sec in data['sections']:
+                if not isinstance(sec, dict):
                     continue
-                key = f"feed:{sec_id}:{feed.get('name', '')}"
-                if key in updates_map:
-                    feed['url'] = updates_map[key]
-                    applied.add(key)
-        missing = sorted(set(updates_map) - applied)
-        if missing:
-            raise ValueError(f'Unknown feed key in feed_url_updates: {missing[0]}')
+                sec_id = str(sec.get('id', ''))
+                for feed in (sec.get('feeds') or []):
+                    if isinstance(feed, dict) and f"feed:{sec_id}:{feed.get('name', '')}" == target_key:
+                        return feed
+            return None
+
+        if spec['weather_provider']:
+            weather = data.get('weather')
+            if not isinstance(weather, dict):
+                raise ValueError('Missing weather section in sources.yaml.')
+            weather['provider'] = spec['weather_provider']
+        for pair in spec['replacements']:
+            old_key, new_key = pair['old_key'], pair['new_key']
+            old_parts, new_parts = old_key.split(':', 2), new_key.split(':', 2)
+            if len(old_parts) != 3 or len(new_parts) != 3 or old_parts[1] != new_parts[1]:
+                raise ValueError(f'Invalid replacement mapping: {old_key} -> {new_key}')
+            existing_old = find_feed(old_key)
+            existing_new = find_feed(new_key)
+            if existing_old is not None and existing_new is not None:
+                raise ValueError(f'Replacement target already exists: {new_key}')
+            if existing_old is not None:
+                existing_old['name'] = new_parts[2]
+            elif existing_new is None:
+                raise ValueError(f'Unknown feed key in replacements: {old_key}')
+        for key, url in spec['feed_url_updates'].items():
+            feed = find_feed(key)
+            if feed is None:
+                raise ValueError(f'Unknown feed key in feed_url_updates: {key}')
+            feed['url'] = url
+        for opt in spec['feed_options']:
+            feed = find_feed(opt['key'])
+            if feed is None:
+                raise ValueError(f"Unknown feed key in feed_options: {opt['key']}")
+            if opt['value'] is None:
+                feed.pop(opt['field'], None)
+            else:
+                feed[opt['field']] = opt['value']
         return yaml.safe_dump(data, sort_keys=False, allow_unicode=True).encode('utf-8')
-    raise ValueError('Cannot apply feed_url_updates without YAML parser.')
+    raise ValueError('Cannot apply structured sources.yaml updates without YAML parser.')
 
 
 def _text_has_credentialed_url(text):
@@ -1408,8 +1573,8 @@ def validate_config_invariants(base_cfg, new_cfg, targeted_keys, replacements, f
                 raise ValueError(
                     f'Cross-origin replacement URL for {new_k} requires an explicit complete feed_url_updates entry.'
                 )
-            _check_origin_change_reuse(old_url, new_url)
-        if 'max_items' in new_feeds[new_k] and int(new_feeds[new_k]['max_items']) <= 0:
+        raw_max = new_feeds[new_k].get('max_items')
+        if raw_max is not None and (not _is_int(raw_max) or raw_max <= 0):
             raise ValueError(f'Replacement feed disabled via non-positive max_items: {new_k}')
         rep_map[old_k] = new_k
         used_new.add(new_k)
@@ -1421,7 +1586,8 @@ def validate_config_invariants(base_cfg, new_cfg, targeted_keys, replacements, f
             if new_feeds[old_key] != old_info:
                 raise ValueError(f'Proposed fix modified unrelated feed: {old_key}')
         else:
-            if 'max_items' in new_feeds[old_key] and int(new_feeds[old_key]['max_items']) <= 0:
+            raw_max = new_feeds[old_key].get('max_items')
+            if raw_max is not None and (not _is_int(raw_max) or raw_max <= 0):
                 raise ValueError(f'Targeted feed disabled via non-positive max_items: {old_key}')
             old_url = old_info['url']
             new_url = new_feeds[old_key]['url']
@@ -1430,7 +1596,6 @@ def validate_config_invariants(base_cfg, new_cfg, targeted_keys, replacements, f
                     raise ValueError(
                         f'Cross-origin URL change for {old_key} requires an explicit complete feed_url_updates entry.'
                     )
-                _check_origin_change_reuse(old_url, new_url)
     for new_key in new_feeds:
         if new_key not in base_feeds and new_key not in used_new:
             raise ValueError(f'Proposed fix added undeclared feed: {new_key}')
@@ -1807,12 +1972,17 @@ def build_healer_context(baseline, failures, max_bytes=92000, *, decoded_sources
                 text = sanitize_sources_yaml_bytes(data)
                 if text is None:
                     continue
+            header = (
+                '=== REDACTED JSON SNAPSHOT (do not use edits[] on this file; '
+                f'update via replacements, feed_url_updates, and sources_updates): {rel} ==='
+            )
         else:
             try:
-                text = redact_sensitive_urls(data.decode('utf-8'))
+                text = redact_credentialed_urls(data.decode('utf-8'))
             except UnicodeDecodeError:
                 continue
-        section = f'\n=== FILE: {rel} ===\n{text}\n'
+            header = f'=== FILE: {rel} ==='
+        section = f'\n{header}\n{text}\n'
         size = len(section.encode('utf-8'))
         if total + size > max_bytes:
             continue
@@ -1840,24 +2010,25 @@ def parse_healer_json(raw):
     pr_title = parsed.get('pr_title')
     replacements = parsed.get('replacements')
     feed_url_updates = parsed.get('feed_url_updates', [])
+    sources_updates = parsed.get('sources_updates')
     edits = parsed.get('edits')
     if (not isinstance(fixable, bool) or not isinstance(summary, str)
             or not 1 <= len(summary.strip()) <= 1000 or not isinstance(pr_title, str)):
         raise ValueError('Invalid healer metadata in agent output.')
-    if not isinstance(replacements, list) or len(replacements) > MAX_EDITS:
-        raise ValueError('Invalid replacements list in healer output.')
-    validated_replacements = []
-    for pair in replacements:
-        if (not isinstance(pair, dict) or not isinstance(pair.get('old_key'), str)
-                or not isinstance(pair.get('new_key'), str)):
-            raise ValueError('Invalid replacement entry in healer output.')
-        validated_replacements.append({'old_key': pair['old_key'], 'new_key': pair['new_key']})
+    validated_replacements = _validate_replacements_list(replacements)
     explicit_urls = _validate_feed_url_updates(feed_url_updates)
     validated_url_updates = [{'key': k, 'url': v} for k, v in explicit_urls.items()]
+    validated_sources_updates = _validate_sources_updates(sources_updates)
     if not isinstance(edits, list) or len(edits) > MAX_EDITS:
         raise ValueError('Invalid edits list in healer output.')
-    if fixable and not edits and not validated_url_updates:
-        raise ValueError('Fixable healer output must include at least one edit or feed_url_updates entry.')
+    has_structured_sources = bool(
+        validated_replacements
+        or validated_url_updates
+        or validated_sources_updates['weather_provider']
+        or validated_sources_updates['feed_options']
+    )
+    if fixable and not edits and not has_structured_sources:
+        raise ValueError('Fixable healer output must include at least one edit or structured sources update.')
     validated_edits = []
     for item in edits:
         if not isinstance(item, dict):
@@ -1876,13 +2047,17 @@ def parse_healer_json(raw):
         'pr_title': sanitize_text(pr_title.strip() or 'fix(brief): repair failing feed or data source', 100),
         'replacements': validated_replacements,
         'feed_url_updates': validated_url_updates,
+        'sources_updates': validated_sources_updates,
         'edits': validated_edits,
     }
 
 
-def apply_structured_edits(baseline, edits, feed_url_updates=(), *, yaml_updater=None):
+def apply_structured_edits(baseline, edits, feed_url_updates=(), *,
+                           replacements=(), sources_updates=None, yaml_updater=None):
     files = dict(baseline)
     explicit_urls = _validate_feed_url_updates(feed_url_updates)
+    validated_replacements = _validate_replacements_list(replacements)
+    validated_sources = _validate_sources_updates(sources_updates)
     for edit in edits:
         rel = validate_healer_path(edit['path'])
         action = edit['action']
@@ -1920,11 +2095,18 @@ def apply_structured_edits(baseline, edits, feed_url_updates=(), *, yaml_updater
             if b'\0' in files[rel]:
                 raise ValueError(f'Cannot delete binary file: {rel}')
             del files[rel]
-    if explicit_urls:
+    if (explicit_urls or validated_replacements
+            or validated_sources['weather_provider'] or validated_sources['feed_options']):
         if 'kindle-brief/sources.yaml' not in files:
-            raise ValueError('Cannot apply feed_url_updates without kindle-brief/sources.yaml.')
+            raise ValueError('Cannot apply structured sources.yaml updates without kindle-brief/sources.yaml.')
+        spec = {
+            'replacements': validated_replacements,
+            'feed_url_updates': explicit_urls,
+            'weather_provider': validated_sources['weather_provider'],
+            'feed_options': validated_sources['feed_options'],
+        }
         files['kindle-brief/sources.yaml'] = apply_feed_url_updates_to_bytes(
-            files['kindle-brief/sources.yaml'], explicit_urls, yaml_updater=yaml_updater
+            files['kindle-brief/sources.yaml'], spec, yaml_updater=yaml_updater
         )
     parent_prefixes = set()
     for rel in files:
@@ -1987,8 +2169,11 @@ def run_healer_agent(context, models=None):
         'query or alternative feed, fixing a broken weather/surf parser, or fixing a Python exception). '
         'Do NOT disable weather/surf, change weather/surf locations, or delete/rename feeds unless you '
         'declare an explicit 1-to-1 replacement in replacements=[{old_key, new_key}] within the same section. '
-        'For any feed URL update (and required for all cross-origin URL changes), supply the complete new '
-        'URL in feed_url_updates=[{key, url}] rather than patching redacted URLs in sources.yaml. '
+        'kindle-brief/sources.yaml is shown as a redacted JSON snapshot — do NOT put kindle-brief/sources.yaml '
+        'in edits[]; instead update it via replacements=[{old_key, new_key}] (renames in place), '
+        'feed_url_updates=[{key, url}] (complete new URLs, applied after renames), and '
+        'sources_updates={weather_provider: ""|"bom"|"open-meteo", feed_options: [{key, field, value}]} '
+        '(use empty value "" to clear an optional feed field). Use edits[] only for Python files. '
         'Do NOT touch deliver.py, cli.py, pyproject.toml, uv.lock, scripts/, or .github/. '
         'If the error cannot be fixed safely in code, set fixable=false with empty edits. Return the schema only.'
     )
@@ -2422,6 +2607,7 @@ def heal_from_health(repo, health, token, state, *,
             flush_pending_alerts(repo, token, state, now)
             return True
         plan_url_updates = plan.get('feed_url_updates') or []
+        plan_sources_updates = plan.get('sources_updates') or {}
         orig_baseline = baseline
         latest_base = base
         touched_paths = set()
@@ -2436,6 +2622,8 @@ def heal_from_health(repo, health, token, state, *,
                 baseline,
                 plan['edits'],
                 plan_url_updates,
+                replacements=plan['replacements'],
+                sources_updates=plan_sources_updates,
                 yaml_updater=lambda raw_yaml, umap, ref=base: update_feed_urls_offline(
                     build_docker_image(ref), ref, raw_yaml, umap
                 ),

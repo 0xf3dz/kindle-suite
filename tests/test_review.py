@@ -877,6 +877,7 @@ class Review(unittest.TestCase):
             'fixable': True, 'summary': 'Use fallback feed', 'pr_title': 'fix(brief): replace 403 feed',
             'replacements': [],
             'feed_url_updates': [{'key': RW, 'url': 'https://fixed.example/rss'}],
+            'sources_updates': {'weather_provider': '', 'feed_options': []},
             'edits': [],
         }})
         with hp('subprocess.run',
@@ -890,25 +891,89 @@ class Review(unittest.TestCase):
             self.assertIn('--settings', args)
             self.assertIn(HEALER_AGY_DENY_SETTINGS, args)
 
-        # feed_url_updates rewrites a feed URL cleanly without needing raw redacted YAML text.
+        # Structured sources.yaml updates (replacements, feed_url_updates, weather_provider, feed_options)
+        # work cleanly with edits=[] from the redacted JSON context snapshot (local PyYAML + Docker script).
         yaml_base = {
             'kindle-brief/sources.yaml': (
-                'title: Brief\nsections:\n'
+                'title: Brief\n'
+                'weather:\n  enabled: true\n  provider: bom\n  location_name: Redcliffe\n'
+                '  bom_area: QLD_PT148\n  latitude: -27.2\n  longitude: 153.1\n  timezone: UTC\n'
+                'sections:\n'
                 '  - id: "long-reads"\n    title: "Long Reads"\n    mode: "full_web"\n'
                 '    feeds:\n'
                 '      - name: "Rest of World"\n'
                 '        url: "https://a.test/secret-sub/rss?access=OPAQUE99"\n'
+                '        url_contains: "/old/"\n'
                 '        max_items: 2\n'
             ).encode('utf-8'),
+            'kindle-brief/brief/fetch.py': (
+                'W_URL = "https://api.open-meteo.com/v1/forecast"\n'
+                'M_URL = "https://marine-api.open-meteo.com/v1/marine"\n'
+                'CRED = "https://u:SECRET99@api.example.test/v1?api_key=TOK99"\n'
+            ).encode('utf-8'),
         }
+        ctx_struct = build_healer_context(yaml_base, [
+            {'key': RW, 'kind': 'feed', 'source': 'Rest of World', 'section': 'long-reads',
+             'error_class': 'HTTPStatusError', 'status_code': 403, 'streak': 2},
+        ])
+        self.assertIn('REDACTED JSON SNAPSHOT', ctx_struct)
+        self.assertIn('https://api.open-meteo.com/v1/forecast', ctx_struct)
+        self.assertIn('https://marine-api.open-meteo.com/v1/marine', ctx_struct)
+        self.assertNotIn('SECRET99', ctx_struct)
+        self.assertNotIn('TOK99', ctx_struct)
+        self.assertNotIn('OPAQUE99', ctx_struct)
         upd_url, _ = healer_apply_edits(
-            yaml_base, [],
-            feed_url_updates=[{'key': RW, 'url': 'https://fixed.example/rss.xml'}],
+            yaml_base,
+            [{'path': 'kindle-brief/brief/fetch.py', 'action': 'replace',
+              'old_text': 'W_URL = "https://api.open-meteo.com/v1/forecast"',
+              'new_text': 'W_URL = "https://api.open-meteo.com/v1/forecast"  # ok'}],
+            feed_url_updates=[{'key': 'feed:long-reads:Rest of World Alt',
+                               'url': 'https://fixed.example/rss.xml'}],
+            replacements=[{'old_key': RW, 'new_key': 'feed:long-reads:Rest of World Alt'}],
+            sources_updates={
+                'weather_provider': 'open-meteo',
+                'feed_options': [
+                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'url_contains', 'value': ''},
+                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'max_age_hours', 'value': '72'},
+                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'stop_before_heading', 'value': 'Related'},
+                ],
+            },
         )
         new_yaml_txt = upd_url['kindle-brief/sources.yaml'].decode('utf-8')
+        self.assertIn('Rest of World Alt', new_yaml_txt)
         self.assertIn('https://fixed.example/rss.xml', new_yaml_txt)
+        self.assertIn('provider: open-meteo', new_yaml_txt)
+        self.assertIn('max_age_hours: 72', new_yaml_txt)
+        self.assertIn('stop_before_heading: Related', new_yaml_txt)
+        self.assertNotIn('url_contains', new_yaml_txt)
         self.assertNotIn('secret-sub', new_yaml_txt)
         self.assertNotIn('OPAQUE99', new_yaml_txt)
+        # Verify the Docker-side UPDATE_FEED_URLS_SCRIPT produces the exact same structured result.
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            (troot / 'sources.yaml').write_bytes(yaml_base['kindle-brief/sources.yaml'])
+            spec_file = troot / '__healer_url_updates.json'
+            spec_file.write_text(json.dumps({
+                'replacements': [{'old_key': RW, 'new_key': 'feed:long-reads:Rest of World Alt'}],
+                'feed_url_updates': {'feed:long-reads:Rest of World Alt': 'https://fixed.example/rss.xml'},
+                'weather_provider': 'open-meteo',
+                'feed_options': [
+                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'url_contains', 'value': None},
+                    {'key': 'feed:long-reads:Rest of World Alt', 'field': 'max_age_hours', 'value': 72},
+                ],
+            }), encoding='utf-8')
+            from scripts.brief_healer import UPDATE_FEED_URLS_SCRIPT
+            upd_script = troot / '__healer_update_urls.py'
+            upd_script.write_text(
+                UPDATE_FEED_URLS_SCRIPT.replace('/suite/__healer_url_updates.json', str(spec_file)),
+                encoding='utf-8',
+            )
+            script_out = subprocess.check_output([sys.executable, str(upd_script)], cwd=troot, text=True)
+            self.assertIn('Rest of World Alt', script_out)
+            self.assertIn('https://fixed.example/rss.xml', script_out)
+            self.assertIn('provider: open-meteo', script_out)
+            self.assertIn('max_age_hours: 72', script_out)
+            self.assertNotIn('url_contains', script_out)
         # Modifying a public feed beside an unrelated private credentialed/tokenized feed fails closed before push.
         priv_yaml = {
             'kindle-brief/sources.yaml': (
@@ -1133,7 +1198,9 @@ class Review(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, 'Unknown target key'):
             validate_config_invariants(base_cfg, base_cfg, ['bogus:target'], [])
-        # Accept explicit 1-to-1 same-section replacement with explicit complete feed_url_updates.
+        # Accept explicit 1-to-1 same-section replacement with explicit complete feed_url_updates,
+        # including cross-origin feeds sharing common paths (/rss.xml) or query values (hl=en-AU&ceid=AU:en),
+        # and tolerate max_items=None without TypeError (while still rejecting max_items=0).
         resolved = validate_config_invariants(
             base_cfg, renamed_cfg, [RW, ERW],
             [{'old_key': RW, 'new_key': 'feed:long-reads:New Name'}],
@@ -1143,6 +1210,50 @@ class Review(unittest.TestCase):
             (RW, 'feed:long-reads:New Name'),
             (ERW, 'extract:long-reads:New Name'),
         ])
+        shared_path_base = {**base_cfg, 'feeds': {
+            **base_cfg['feeds'],
+            RW: {
+                **base_cfg['feeds'][RW],
+                'url': 'https://old.example/rss.xml?hl=en-AU&gl=AU&ceid=AU:en',
+                'max_items': None,
+            },
+        }}
+        shared_path_new = {**shared_path_base, 'feeds': {
+            **shared_path_base['feeds'],
+            RW: {
+                **shared_path_base['feeds'][RW],
+                'url': 'https://news.google.com/rss.xml?q=site:old.example&hl=en-AU&gl=AU&ceid=AU:en',
+                'max_items': None,
+            },
+        }}
+        self.assertEqual(
+            validate_config_invariants(
+                shared_path_base, shared_path_new, [RW], [],
+                feed_url_updates=[{
+                    'key': RW,
+                    'url': 'https://news.google.com/rss.xml?q=site:old.example&hl=en-AU&gl=AU&ceid=AU:en',
+                }],
+            ),
+            [(RW, RW)],
+        )
+        none_rep_cfg = {**renamed_cfg, 'feeds': {
+            **renamed_cfg['feeds'],
+            'feed:long-reads:New Name': {**renamed_cfg['feeds']['feed:long-reads:New Name'], 'max_items': None},
+        }}
+        self.assertEqual(
+            validate_config_invariants(
+                base_cfg, none_rep_cfg, [RW],
+                [{'old_key': RW, 'new_key': 'feed:long-reads:New Name'}],
+                feed_url_updates=[{'key': 'feed:long-reads:New Name', 'url': 'https://c.test/rss'}],
+            ),
+            [(RW, 'feed:long-reads:New Name')],
+        )
+        zero_max_cfg = {**base_cfg, 'feeds': {
+            **base_cfg['feeds'],
+            RW: {**base_cfg['feeds'][RW], 'max_items': 0},
+        }}
+        with self.assertRaisesRegex(ValueError, 'non-positive max_items'):
+            validate_config_invariants(base_cfg, zero_max_cfg, [RW], [])
         # Reject disabling weather.
         no_weather = {**base_cfg, 'weather': {**base_cfg['weather'], 'enabled': False}}
         with self.assertRaisesRegex(ValueError, 'disabled weather'):
@@ -1757,9 +1868,15 @@ class Review(unittest.TestCase):
                     'section': url_sec, 'error_class': 'HTTPStatusError', 'status_code': 403, 'streak': 2}
         ctx_tpl = build_healer_context({
             'kindle-brief/sources.yaml': b'title: Brief\nsections: []\n',
-            'tests/test_suite.py': b'u = f"http://localhost:{port}/feed"\n',
+            'tests/test_suite.py': (
+                b'u = f"http://localhost:{port}/feed"\n'
+                b's = f"http://user:TPLPASS@localhost:{port}/feed?api_key=TPLKEY"\n'
+            ),
         }, [url_diag])
+        self.assertIn('http://localhost:{port}/feed', ctx_tpl)
         self.assertIn('<redacted-url>', ctx_tpl)
+        self.assertNotIn('TPLPASS', ctx_tpl)
+        self.assertNotIn('TPLKEY', ctx_tpl)
         self.assertIn('<redacted-url>', redact_display_label('See http://host:{bad}/path'))
         for rendered in (format_diagnostic_line(url_diag), slugify([url_feed_key]), ctx_tpl):
             for secret in ('sub-path', 'TOPSECRET99', 'private-sec', 'SECSECRET88'):
