@@ -105,9 +105,10 @@ class Suite(unittest.TestCase):
                     self.assertEqual(failure['key'], 'extract:local:example.org')
 
     def test_health_report_rejects_missing_state_path_nesting(self):
-        for state, health in [
-            ('state.json', 'state.json/health.json'),
-            ('history/state.json', 'history'),
+        for state, health, expected in [
+            ('state.json', 'state.json/health.json', '--health-out conflicts'),
+            ('history/state.json', 'history', '--health-out conflicts'),
+            ('state.json', 'state.json/../health.json', ".."),
         ]:
             with self.subTest(state=state, health=health), tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)
@@ -118,9 +119,9 @@ class Suite(unittest.TestCase):
                     command, cwd=folder, capture_output=True, text=True, timeout=30,
                 )
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn('--health-out conflicts', result.stderr)
+                self.assertIn(expected, result.stderr)
                 self.assertFalse((folder / state).exists())
-                self.assertFalse((folder / health).exists())
+                self.assertFalse((folder / 'health.json').exists())
 
     def test_brief_health_report_captures_success_and_feed_failures(self):
         with tempfile.TemporaryDirectory() as tmp:

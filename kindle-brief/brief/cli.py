@@ -30,14 +30,15 @@ def _default_output_path(tz_name: str, out_dir: Path, now_utc: datetime) -> Path
 def _write_health_report(health_out: Path | None, report: dict) -> None:
     if health_out is None:
         return
-    health_out.parent.mkdir(parents=True, exist_ok=True)
+    resolved = health_out.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
-        "w", dir=health_out.parent, delete=False, encoding="utf-8"
+        "w", dir=resolved.parent, delete=False, encoding="utf-8"
     ) as handle:
         json.dump(report, handle, indent=2, sort_keys=True)
         handle.write("\n")
         temp_name = handle.name
-    os.replace(temp_name, health_out)
+    os.replace(temp_name, resolved)
 
 
 def _dedupe_failures(diagnostics: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -56,9 +57,11 @@ def _ensure_distinct_health_path(
     protected_paths: list[Path | None],
     *,
     reserve_default_out: bool = False,
-) -> None:
+) -> Path | None:
     if health_out is None:
-        return
+        return None
+    if ".." in health_out.parts:
+        raise ValueError(f"--health-out must not contain '..' components: {health_out}")
     resolved_health = health_out.resolve()
     if resolved_health.suffix.lower() == ".epub":
         raise ValueError(f"--health-out must not target an EPUB file: {health_out}")
@@ -76,6 +79,7 @@ def _ensure_distinct_health_path(
             or resolved_health in resolved_other.parents
         ):
             raise ValueError(f"--health-out conflicts with existing target path: {other}")
+    return resolved_health
 
 
 def _run_build(
@@ -89,7 +93,7 @@ def _run_build(
     health_out: Path | None = None,
     env_path: Path | None = None,
 ) -> int:
-    _ensure_distinct_health_path(
+    write_health = _ensure_distinct_health_path(
         health_out,
         [config_path, state_path, env_path, output_path],
         reserve_default_out=output_path is None,
@@ -97,7 +101,6 @@ def _run_build(
     now_utc = datetime.now(tz=timezone.utc)
     diagnostics: list[dict[str, object]] = []
     feed_stats: dict[str, dict[str, object]] = {}
-    write_health = health_out
     report: dict = {
         "timestamp": now_utc.isoformat(),
         "ok": False,
