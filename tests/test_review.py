@@ -44,18 +44,23 @@ from scripts.review_worker import (
     cold_review,
     has_existing_verdict,
     needs_workflow_clearance,
+    review_once,
     review_pr,
+    suite_e2e_status,
 )
 from scripts.revision_worker import (
     AGY_DENY_SETTINGS as REVISION_AGY_DENY_SETTINGS,
     apply_structured_edits,
+    build_docker_image as revision_build_docker_image,
     commit_validated_changes,
     has_trusted_changes,
     load_tree_blobs,
+    revise_once,
     revise_pr,
     run_revision_agent,
+    snapshot,
 )
-from scripts.submit import require_text, require_workflow_clearance, snapshot, tested_push
+from scripts.submit import require_text, require_workflow_clearance, tested_push
 
 
 H = 'scripts.brief_healer.'
@@ -227,19 +232,57 @@ class Review(unittest.TestCase):
         self.assertFalse(has_existing_verdict(
             [[{'user': {'login': 'github-actions[bot]'}, 'commit_id': 'old', 'state': 'APPROVED'}]], 'h'))
 
-    def test_worker_dispatches_rejection_when_isolated_tests_fail(self):
+    def test_worker_dispatches_rejection_when_suite_e2e_fails_and_waits_when_pending(self):
         repo = 'owner/project'
         pr = {'number': 7, 'state': 'open', 'base': {'ref': 'main', 'sha': 'b'},
               'head': {'repo': {'full_name': repo}, 'sha': 'h'}}
+        # Direct unit checks on suite_e2e_status (filtering app, head_sha, latest id, cancelled/pending).
+        with patch('scripts.review_worker.gh_api', return_value={'check_runs': [
+            {'id': 1, 'name': 'Suite E2E', 'app': {'slug': 'third-party'}, 'head_sha': 'h',
+             'status': 'completed', 'conclusion': 'success'},
+            {'id': 2, 'name': 'Suite E2E', 'app': {'slug': 'github-actions'}, 'head_sha': 'other',
+             'status': 'completed', 'conclusion': 'success'},
+        ]}):
+            self.assertEqual(suite_e2e_status(repo, 'h', 'tok'), ('pending', ''))
+        with patch('scripts.review_worker.gh_api', return_value={'check_runs': [
+            {'id': 10, 'name': 'Suite E2E', 'app': {'slug': 'github-actions'}, 'head_sha': 'h',
+             'status': 'completed', 'conclusion': 'failure'},
+            {'id': 11, 'name': 'Suite E2E', 'app': {'slug': 'github-actions'}, 'head_sha': 'h',
+             'status': 'completed', 'conclusion': 'success'},
+        ]}):
+            self.assertEqual(suite_e2e_status(repo, 'h', 'tok'), ('success', ''))
+        with patch('scripts.review_worker.gh_api', return_value={'check_runs': [
+            {'id': 12, 'name': 'Suite E2E', 'app': {'slug': 'github-actions'}, 'head_sha': 'h',
+             'status': 'completed', 'conclusion': 'cancelled'},
+        ]}):
+            self.assertEqual(suite_e2e_status(repo, 'h', 'tok'), ('pending', ''))
+        # Pending Suite E2E skips without calling cold_review or dispatching a verdict.
         state = {}
         clearance = subprocess.CompletedProcess([], 1, stdout='', stderr='')
         with (patch('scripts.review_worker.gh_api', return_value=[[]]),
+              patch('scripts.review_worker.ensure_base_commit'),
               patch('scripts.review_worker.run'),
               patch('scripts.review_worker.subprocess.check_output', return_value=b'app.py\0'),
               patch('scripts.review_worker.subprocess.run', return_value=clearance),
               patch('scripts.review_worker.review_diff', return_value='diff --git a/a b/a'),
               patch('scripts.review_worker.build_review_payload', return_value='payload'),
-              patch('scripts.review_worker.isolated_check', side_effect=RuntimeError('E2E failed')),
+              patch('scripts.review_worker.suite_e2e_status', return_value=('pending', '')),
+              patch('scripts.review_worker.cold_review') as cold,
+              patch('scripts.review_worker.dispatch_verdict') as dispatch):
+            self.assertFalse(review_pr(repo, pr, Path('key'), 'tok', state))
+            cold.assert_not_called()
+            dispatch.assert_not_called()
+            self.assertEqual(state, {})
+        # Failed Suite E2E dispatches REQUEST_CHANGES without calling cold_review.
+        with (patch('scripts.review_worker.gh_api', return_value=[[]]),
+              patch('scripts.review_worker.ensure_base_commit'),
+              patch('scripts.review_worker.run'),
+              patch('scripts.review_worker.subprocess.check_output', return_value=b'app.py\0'),
+              patch('scripts.review_worker.subprocess.run', return_value=clearance),
+              patch('scripts.review_worker.review_diff', return_value='diff --git a/a b/a'),
+              patch('scripts.review_worker.build_review_payload', return_value='payload'),
+              patch('scripts.review_worker.suite_e2e_status',
+                    return_value=('failure', "GitHub Actions 'Suite E2E' failed (conclusion: failure).")),
               patch('scripts.review_worker.cold_review') as cold,
               patch('scripts.review_worker.dispatch_verdict') as dispatch):
             self.assertTrue(review_pr(repo, pr, Path('key'), 'tok', state))
@@ -247,8 +290,19 @@ class Review(unittest.TestCase):
             dispatch.assert_called_once()
             verdict = dispatch.call_args.args[4]
             self.assertEqual(verdict['decision'], 'REQUEST_CHANGES')
-            self.assertIn('E2E failed', verdict['reason'])
+            self.assertIn('Suite E2E', verdict['reason'])
             self.assertIn('7:b:h', state)
+        # Idle polls with zero open PRs perform zero git fetches in both review_once and revise_once.
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / 'state.json'
+            with (patch('scripts.review_worker.gh_api', return_value=[]),
+                  patch('scripts.review_worker.run') as rev_run):
+                review_once(repo, Path('key'), 'tok', sp)
+                rev_run.assert_not_called()
+            with (patch('scripts.revision_worker.gh_api', return_value=[]),
+                  patch('scripts.revision_worker.run') as rvs_run):
+                revise_once(repo, 'tok', sp)
+                rvs_run.assert_not_called()
 
     def test_worker_blocks_uncleared_trusted_paths(self):
         repo = 'owner/project'
@@ -260,10 +314,11 @@ class Review(unittest.TestCase):
         self.assertTrue(needs_workflow_clearance(b'.github/workflows/checks.yml\0'))
         self.assertFalse(needs_workflow_clearance(b'app.py\0'))
         with (patch('scripts.review_worker.gh_api', return_value=[[]]),
+              patch('scripts.review_worker.ensure_base_commit'),
               patch('scripts.review_worker.run'),
               patch('scripts.review_worker.subprocess.check_output', return_value=b'scripts/review_worker.py\0'),
               patch('scripts.review_worker.subprocess.run', return_value=clearance),
-              patch('scripts.review_worker.isolated_check') as check,
+              patch('scripts.review_worker.suite_e2e_status') as check,
               patch('scripts.review_worker.dispatch_verdict') as dispatch):
             self.assertFalse(review_pr(repo, pr, Path('key'), 'tok', state))
             check.assert_not_called()
@@ -277,12 +332,14 @@ class Review(unittest.TestCase):
         state = {}
         clearance = subprocess.CompletedProcess([], 1, stdout='', stderr='')
         with (patch('scripts.review_worker.gh_api', return_value=[[]]),
+              patch('scripts.review_worker.ensure_base_commit'),
               patch('scripts.review_worker.run'),
               patch('scripts.review_worker.subprocess.check_output', return_value=b'app.py\0'),
               patch('scripts.review_worker.subprocess.run', return_value=clearance),
               patch('scripts.review_worker.review_diff', return_value='diff --git a/a b/a'),
               patch('scripts.review_worker.build_review_payload', return_value='payload'),
-              patch('scripts.review_worker.isolated_check', side_effect=subprocess.TimeoutExpired('docker', 900)),
+              patch('scripts.review_worker.suite_e2e_status',
+                    return_value=('failure', "GitHub Actions 'Suite E2E' failed (conclusion: timed_out).")),
               patch('scripts.review_worker.dispatch_verdict') as dispatch):
             self.assertTrue(review_pr(repo, pr, Path('key'), 'tok', state))
             self.assertEqual(dispatch.call_args.args[4]['decision'], 'REQUEST_CHANGES')
@@ -446,7 +503,7 @@ class Review(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 1, stdout='', stderr='quota exceeded for @owner')
             return subprocess.CompletedProcess(args, 0, stdout=good, stderr='')
 
-        with patch('scripts.revision_worker.subprocess.run', side_effect=fake_run) as mock_run:
+        with (patch('scripts.revision_worker.subprocess.run', side_effect=fake_run) as mock_run):
             plan = run_revision_agent('DIFF_CONTEXT', '@owner fix x', models='primary/model,agy')
             self.assertEqual(plan['edits'][0]['path'], 'app.py')
             self.assertEqual(seen_cwd_entries, [[], []])
@@ -455,7 +512,19 @@ class Review(unittest.TestCase):
             self.assertIn('--no-tools', omp_args)
             self.assertIn('--settings', agy_args)
             self.assertIn(REVISION_AGY_DENY_SETTINGS, agy_args)
+            self.assertIn('--input-format', agy_args)
             self.assertIn('--json-schema', agy_args)
+            sent_msg = json.loads(mock_run.call_args_list[1].kwargs['input'])
+            self.assertEqual(sent_msg['event'], 'user')
+            self.assertIn('DIFF_CONTEXT', sent_msg['message']['content'])
+        # Cached content-addressed VPS Docker image avoids rebuilding when tag already exists.
+        with (patch('scripts.revision_worker.subprocess.check_output', return_value=b'100644 blob abc\tDockerfile\0'),
+              patch('scripts.revision_worker.subprocess.run',
+                    return_value=subprocess.CompletedProcess(['docker'], 0, stdout='sha256:cached\n', stderr='')),
+              patch('scripts.revision_worker.output') as mock_build):
+            tag = revision_build_docker_image('base')
+            self.assertTrue(tag.startswith('kindle-suite-checks:'))
+            mock_build.assert_not_called()
 
         fail = subprocess.CompletedProcess(['agy', '-p', 'SECRET_PROMPT'], 1, stdout='', stderr='auth error @owner')
         with patch('scripts.revision_worker.subprocess.run', return_value=fail):
@@ -561,13 +630,14 @@ class Review(unittest.TestCase):
             return {'decision': 'APPROVE', 'reason': 'Fixed'}
 
         with (patch('scripts.review_worker.gh_api', return_value=[[]]),
+              patch('scripts.review_worker.ensure_base_commit'),
               patch('scripts.review_worker.run'),
               patch('scripts.review_worker.subprocess.check_output', return_value=b'app.py\0'),
               patch('scripts.review_worker.review_diff', return_value='+ok\n'),
               patch('scripts.review_worker.build_review_payload',
                     side_effect=lambda b, h, d, prior_reviews='': d + '\n' + prior_reviews),
-              patch('scripts.review_worker.isolated_check',
-                    side_effect=[RuntimeError(f'Isolated E2E checks failed: {e2e_sentinel}'), None, None]),
+              patch('scripts.review_worker.suite_e2e_status',
+                    side_effect=[('failure', f'Suite E2E failed: {e2e_sentinel}'), ('success', ''), ('success', '')]),
               patch('scripts.review_worker.cold_review', side_effect=fake_cold),
               patch('scripts.review_worker.dispatch_verdict')):
             self.assertTrue(review_pr(repo, pr1, Path('k'), 'tok', state))
