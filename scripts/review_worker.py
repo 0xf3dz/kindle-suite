@@ -201,13 +201,21 @@ def parse_review_json(raw):
 
 def run_agy_review(prompt, payload, schema, env, model_spec):
     model = model_spec.split(':', 1)[1].strip() if ':' in model_spec else ''
-    args = ['agy', '-p', prompt + ' Do not use any tools.', '--no-server', '--disable-slash-commands',
-            '--mode', 'plan', '--print-timeout', '240s', '--output-format', 'json',
+    prefix = prompt + ' Do not use any tools.\n\n'
+    text = prefix + payload
+    if len(text.encode('utf-8')) > 110000:
+        marker = '\n=== PROPOSED FILE:'
+        diff_only = payload.split(marker, 1)[0]
+        text = prefix + diff_only
+        if len(text.encode('utf-8')) > 110000:
+            raise RuntimeError('Review diff exceeds agy command-line limit.')
+    args = ['agy', '-p', text, '--no-server', '--disable-slash-commands',
+            '--print-timeout', '240s', '--output-format', 'json',
             '--json-schema', json.dumps(schema)]
     if model:
         args.extend(['--model', model])
     with tempfile.TemporaryDirectory() as directory:
-        raw = output(*args, cwd=directory, env=env, input=payload, timeout=270)
+        raw = output(*args, cwd=directory, env=env, timeout=270)
     return parse_review_json(raw)
 
 

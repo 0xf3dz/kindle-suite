@@ -216,8 +216,9 @@ class Review(unittest.TestCase):
                            'structured_output': {'decision': 'APPROVE', 'reason': 'Checked diff and tests.'}})
         with patch('scripts.review_worker.output',
                    side_effect=[subprocess.CalledProcessError(1, 'omp'), good]) as mock_out:
-            result = cold_review('DIFF', models='primary/model,agy')
+            result = cold_review('DIFF_BODY', models='primary/model,agy')
             self.assertEqual(result['decision'], 'APPROVE')
             self.assertEqual(mock_out.call_count, 2)
             self.assertIn('--model=primary/model', mock_out.call_args_list[0].args)
             self.assertEqual(mock_out.call_args_list[1].args[0], 'agy')
+            self.assertIn('DIFF_BODY', mock_out.call_args_list[1].args[2])
