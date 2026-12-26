@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added an in-reader **Book Glossary** menu in KOReader (Search menu) to browse terms A–Z, by category, saved definitions, and offline search.
 - Added a self-hosted VPS CI and self-healing pipeline:
   - Cached offline Docker E2E (`Suite E2E`) on GitHub Actions with symlink-safe Git-blob staging.
   - Tool-less VPS cold PR reviewer (`scripts/review_worker.py`) with Ed25519-signed receipts verified by `review.yml` (`scripts/publish.py`).

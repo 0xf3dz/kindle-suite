@@ -166,6 +166,13 @@ end
 
 function BookGlossary:addToMainMenu(menu)
     menu.bookglossary = {
+        text = "Book Glossary", sorting_hint = "search",
+        callback = function()
+            if not self:verifyBook() then return notify("Book glossary unavailable.") end
+            require("bookglossary_browser").show(self.store, self.ui.vocabbuilder)
+        end,
+    }
+    menu.bookglossary_retry = {
         text = "Retry queued glossary lookups", sorting_hint = "more_tools",
         callback = function() notify(self:retry()) end,
     }
