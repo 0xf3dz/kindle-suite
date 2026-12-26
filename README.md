@@ -29,7 +29,7 @@ gh variable set COLD_REVIEW_PUBLIC_KEY < .git/cold-review.pub
 2. Commit the change. Keep the working tree clean.
 3. Run `git submit` to validate, push the branch and open the pull request.
 4. Wait for `Suite E2E` (GitHub Actions) and `Cold review` (Hetzner VPS worker) on the pull request.
-5. If the reviewer requests changes, the Hetzner revision worker (`scripts/revision_worker.py`, via `kindle-suite-revise.timer`) automatically attempts up to 2 bounded revisions in an isolated worktree (only for non-trusted paths, verified with offline Docker E2E before pushing) so the cold reviewer re-evaluates the updated commit.
+5. If the reviewer requests changes, the Hetzner revision worker (`scripts/revision_worker.py`, via `kindle-suite-revise.timer`) automatically attempts up to 2 bounded tool-less revisions, validates and commits the resulting text edits in a detached worktree (only for non-trusted paths), and verifies them with offline Docker E2E before pushing so the cold reviewer re-evaluates the updated commit.
    If the PR touches trusted/workflow files or remains blocked after the retry limit, the worker escalates to `@0xf3dz` on the PR and stops until the owner decides whether to revise or close.
 6. Merge only after both checks pass. GitHub deletes the temporary branch.
 

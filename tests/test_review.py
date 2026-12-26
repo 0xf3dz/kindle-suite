@@ -19,11 +19,13 @@ from scripts.review_worker import (
     review_pr,
 )
 from scripts.revision_worker import (
-    agy_revision_settings,
-    collect_sandbox_changes,
+    AGY_DENY_SETTINGS as REVISION_AGY_DENY_SETTINGS,
+    apply_structured_edits,
+    commit_validated_changes,
     has_trusted_changes,
-    require_regular_tree,
+    load_tree_blobs,
     revise_pr,
+    run_revision_agent,
 )
 from scripts.submit import require_text, require_workflow_clearance, snapshot, tested_push
 
@@ -296,6 +298,8 @@ class Review(unittest.TestCase):
         review = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'h1',
                   'state': 'CHANGES_REQUESTED', 'body': 'Fix bug.'}
         self.assertTrue(has_trusted_changes(b'scripts/revision_worker.py\0'))
+        self.assertTrue(has_trusted_changes(b'.gemini/settings.json\0'))
+        self.assertTrue(has_trusted_changes(b'AGENTS.md\0'))
         state = {}
         with (patch('scripts.revision_worker.gh_api', return_value=[[review]]),
               patch('scripts.revision_worker.run'),
@@ -311,7 +315,7 @@ class Review(unittest.TestCase):
         state_limit = {'12': {'attempts': 2, 'last_head': 'h0', 'escalated': False}}
         with (patch('scripts.revision_worker.gh_api', return_value=[[review]]),
               patch('scripts.revision_worker.run'),
-              patch('scripts.revision_worker.require_regular_tree'),
+              patch('scripts.revision_worker.load_tree_blobs', return_value={'app.py': b'x\n'}),
               patch('scripts.revision_worker.subprocess.check_output',
                     side_effect=[b'app.py\0', b'1\t0\tapp.py\0']),
               patch('scripts.revision_worker.post_comment') as comment,
@@ -327,13 +331,13 @@ class Review(unittest.TestCase):
         pr = {'number': 13, 'state': 'open', 'base': {'ref': 'main', 'sha': 'b'},
               'head': {'ref': 'fix/retry', 'repo': {'full_name': repo}, 'sha': 'h1'}}
         review = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'h1',
-                  'state': 'CHANGES_REQUESTED', 'body': 'Fix bug.'}
+                  'state': 'CHANGES_REQUESTED', 'body': '@owner Fix bug.'}
         state = {}
         with (patch('scripts.revision_worker.gh_api', return_value=[[review]]),
               patch('scripts.revision_worker.run'),
-              patch('scripts.revision_worker.require_regular_tree'),
-              patch('scripts.revision_worker.extract_clean_tree', return_value={'app.py': b'x\n'}),
-              patch('scripts.revision_worker.run_revision_agent', side_effect=RuntimeError('boom')),
+              patch('scripts.revision_worker.load_tree_blobs', return_value={'app.py': b'x\n'}),
+              patch('scripts.revision_worker.build_revision_context', return_value='CONTEXT'),
+              patch('scripts.revision_worker.run_revision_agent', side_effect=RuntimeError('@owner failed')),
               patch('scripts.revision_worker.subprocess.check_output',
                     side_effect=[b'app.py\0', b'1\t0\tapp.py\0', b'app.py\0', b'1\t0\tapp.py\0']),
               patch('scripts.revision_worker.post_comment') as comment):
@@ -341,37 +345,44 @@ class Review(unittest.TestCase):
             self.assertEqual(state['13']['attempts'], 1)
             self.assertEqual(state['13']['last_head'], '')
             self.assertFalse(state['13']['escalated'])
+            self.assertNotIn('@owner', comment.call_args.args[2])
             self.assertTrue(revise_pr(repo, pr, 'tok', state, max_attempts=2))
             self.assertEqual(state['13']['attempts'], 2)
             self.assertEqual(state['13']['last_head'], 'h1')
             self.assertTrue(state['13']['escalated'])
             self.assertIn('@owner', comment.call_args.args[2])
 
-    def test_revision_worker_rejects_trusted_binary_git_and_symlinks(self):
-        resolved = Path('/tmp/work').resolve()
-        settings = json.loads(agy_revision_settings(resolved))
-        self.assertIn('command(*)', settings['permissions']['deny'])
-        self.assertIn(f'write_file({resolved}/.git)', settings['permissions']['deny'])
-        self.assertIn('read_file(/opt/)', settings['permissions']['deny'])
-        with tempfile.TemporaryDirectory() as tmp:
-            baseline = {'app.py': b'ok\n'}
-            (Path(tmp) / 'app.py').write_bytes(b'ok\n')
-            (Path(tmp) / 'scripts').mkdir()
-            (Path(tmp) / 'scripts/submit.py').write_text('hacked\n')
-            with self.assertRaisesRegex(ValueError, 'trusted path'):
-                collect_sandbox_changes(tmp, baseline)
-            (Path(tmp) / 'scripts/submit.py').unlink()
-            (Path(tmp) / 'bin.dat').write_bytes(b'\0binary')
-            with self.assertRaisesRegex(ValueError, 'binary'):
-                collect_sandbox_changes(tmp, baseline)
-            (Path(tmp) / 'bin.dat').unlink()
-            (Path(tmp) / '.git').write_text('gitdir: /tmp/evil\n')
-            with self.assertRaisesRegex(ValueError, 'trusted path'):
-                collect_sandbox_changes(tmp, baseline)
-            (Path(tmp) / '.git').unlink()
-            (Path(tmp) / 'sym').symlink_to('/etc/hostname')
-            with self.assertRaisesRegex(ValueError, 'non-regular'):
-                collect_sandbox_changes(tmp, baseline)
+    def test_revision_worker_validates_structured_edits_and_tree(self):
+        baseline = {'app.py': b'x = 1\n', 'old.py': b'old\n', 'img.png': b'\0png'}
+        updated, deleted = apply_structured_edits(baseline, [
+            {'path': 'app.py', 'action': 'replace', 'old_text': 'x = 1', 'new_text': 'x = 2'},
+            {'path': 'new.py', 'action': 'write', 'old_text': '', 'new_text': 'ok = True\n'},
+            {'path': 'old.py', 'action': 'delete', 'old_text': '', 'new_text': ''},
+        ])
+        self.assertEqual(updated, {'app.py': b'x = 2\n', 'new.py': b'ok = True\n'})
+        self.assertEqual(deleted, ['old.py'])
+        for bad_path in ('scripts/submit.py', '.github/workflows/x.yml', '.git/config',
+                         '.gemini/settings.json', 'AGENTS.md', '../escape.py', '/abs.py', 'a\\b.py'):
+            with self.assertRaises(ValueError):
+                apply_structured_edits(baseline, [
+                    {'path': bad_path, 'action': 'write', 'old_text': '', 'new_text': 'bad\n'},
+                ])
+        with self.assertRaisesRegex(ValueError, 'binary'):
+            apply_structured_edits(baseline, [
+                {'path': 'app.py', 'action': 'write', 'old_text': '', 'new_text': 'a\0b'},
+            ])
+        with self.assertRaisesRegex(ValueError, 'matched 0 times'):
+            apply_structured_edits(baseline, [
+                {'path': 'app.py', 'action': 'replace', 'old_text': 'missing', 'new_text': 'x'},
+            ])
+        with self.assertRaisesRegex(ValueError, 'Conflicting'):
+            apply_structured_edits(baseline, [
+                {'path': 'app.py/sub.py', 'action': 'write', 'old_text': '', 'new_text': 'x\n'},
+            ])
+        with self.assertRaisesRegex(ValueError, 'no file changes'):
+            apply_structured_edits(baseline, [
+                {'path': 'app.py', 'action': 'write', 'old_text': '', 'new_text': 'x = 1\n'},
+            ])
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(['git', 'init', '-q', tmp], check=True)
             with patch.dict(os.environ, GIT_DIR=str(Path(tmp) / '.git'), GIT_WORK_TREE=tmp):
@@ -381,4 +392,104 @@ class Review(unittest.TestCase):
                 oid = git('hash-object', '-w', '--stdin', data='/etc/passwd')
                 head = git('mktree', data=f'120000 blob {oid}\tlink\n')
                 with self.assertRaisesRegex(ValueError, 'Non-regular'):
-                    require_regular_tree(head)
+                    load_tree_blobs(head)
+
+    def test_revision_agent_is_toolless_and_sanitizes_errors(self):
+        good = json.dumps({'status': 'SUCCESS', 'structured_output': {
+            'summary': 'Fix bug',
+            'edits': [{'path': 'app.py', 'action': 'replace', 'old_text': 'x = 1', 'new_text': 'x = 2'}],
+        }})
+        seen_cwd_entries = []
+
+        def fake_run(args, cwd, env, input=None, capture_output=True, text=True, timeout=None):
+            seen_cwd_entries.append(list(Path(cwd).iterdir()))
+            if args[0] == 'omp':
+                return subprocess.CompletedProcess(args, 1, stdout='', stderr='quota exceeded for @owner')
+            return subprocess.CompletedProcess(args, 0, stdout=good, stderr='')
+
+        with patch('scripts.revision_worker.subprocess.run', side_effect=fake_run) as mock_run:
+            plan = run_revision_agent('DIFF_CONTEXT', '@owner fix x', models='primary/model,agy')
+            self.assertEqual(plan['edits'][0]['path'], 'app.py')
+            self.assertEqual(seen_cwd_entries, [[], []])
+            omp_args = mock_run.call_args_list[0].args[0]
+            agy_args = mock_run.call_args_list[1].args[0]
+            self.assertIn('--no-tools', omp_args)
+            self.assertIn('--settings', agy_args)
+            self.assertIn(REVISION_AGY_DENY_SETTINGS, agy_args)
+            self.assertIn('--json-schema', agy_args)
+
+        fail = subprocess.CompletedProcess(['agy', '-p', 'SECRET_PROMPT'], 1, stdout='', stderr='auth error @owner')
+        with patch('scripts.revision_worker.subprocess.run', return_value=fail):
+            with self.assertRaises(RuntimeError) as ctx:
+                run_revision_agent('SECRET_DIFF', '@owner SECRET_FEEDBACK', models='agy')
+            err = str(ctx.exception)
+            self.assertIn('exited with code 1', err)
+            self.assertIn('auth error', err)
+            self.assertNotIn('SECRET_PROMPT', err)
+            self.assertNotIn('SECRET_DIFF', err)
+            self.assertNotIn('SECRET_FEEDBACK', err)
+            self.assertNotIn('--settings', err)
+            self.assertNotIn('@owner', err)
+
+    def test_revision_commit_handles_dir_file_swaps_literal_paths_and_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            subprocess.run(['git', '-C', tmp, 'config', 'user.name', 'Test'], check=True)
+            subprocess.run(['git', '-C', tmp, 'config', 'user.email', 'test@example.org'], check=True)
+            (Path(tmp) / 'swap').write_text('file\n')
+            (Path(tmp) / 'dirswap').mkdir()
+            (Path(tmp) / 'dirswap' / 'inner.py').write_text('inner\n')
+            (Path(tmp) / 'app.py').write_text('x = 1\n')
+            subprocess.run(['git', '-C', tmp, 'add', '.'], check=True)
+            subprocess.run(['git', '-C', tmp, 'commit', '-q', '-m', 'base'], check=True)
+            base = subprocess.check_output(['git', '-C', tmp, 'rev-parse', 'HEAD'], text=True).strip()
+            (Path(tmp) / 'app.py').write_text('x = 2\n')
+            subprocess.run(['git', '-C', tmp, 'commit', '-q', '-am', 'pr'], check=True)
+            head = subprocess.check_output(['git', '-C', tmp, 'rev-parse', 'HEAD'], text=True).strip()
+            with patch.dict(os.environ, GIT_DIR=str(Path(tmp) / '.git'), GIT_WORK_TREE=tmp):
+                new_head = commit_validated_changes(
+                    base, head,
+                    updated={'swap/child.py': b'child\n', 'dirswap': b'now-file\n', 'file[1].txt': b'glob\n'},
+                    deleted=['swap', 'dirswap/inner.py'],
+                    message='fix: swap paths',
+                )
+                tree = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', new_head], text=True).splitlines()
+                self.assertIn('swap/child.py', tree)
+                self.assertIn('dirswap', tree)
+                self.assertIn('file[1].txt', tree)
+                self.assertNotIn('dirswap/inner.py', tree)
+                with self.assertRaisesRegex(ValueError, 'oversized'):
+                    commit_validated_changes(
+                        base, head,
+                        updated={'big.txt': b'a' * 260000},
+                        deleted=[],
+                        message='fix: too big',
+                    )
+
+    def test_revision_worker_happy_path_and_comment_failure_preserves_attempt_state(self):
+        repo = 'owner/project'
+        pr = {'number': 14, 'state': 'open', 'base': {'ref': 'main', 'sha': 'b'},
+              'head': {'ref': 'fix/ok', 'repo': {'full_name': repo}, 'sha': 'h1'}}
+        review = {'user': {'login': 'github-actions[bot]'}, 'commit_id': 'h1',
+                  'state': 'CHANGES_REQUESTED', 'body': 'Fix x.'}
+        plan = {'summary': 'Fix x',
+                'edits': [{'path': 'app.py', 'action': 'replace', 'old_text': 'x = 1', 'new_text': 'x = 2'}]}
+        state = {}
+        with (patch('scripts.revision_worker.gh_api', return_value=[[review]]),
+              patch('scripts.revision_worker.run') as mock_run,
+              patch('scripts.revision_worker.load_tree_blobs', return_value={'app.py': b'x = 1\n'}),
+              patch('scripts.revision_worker.build_revision_context', return_value='CONTEXT'),
+              patch('scripts.revision_worker.run_revision_agent', return_value=plan),
+              patch('scripts.revision_worker.commit_validated_changes', return_value='h2'),
+              patch('scripts.revision_worker.isolated_check') as mock_check,
+              patch('scripts.revision_worker.subprocess.check_output',
+                    side_effect=[b'app.py\0', b'1\t0\tapp.py\0']),
+              patch('scripts.revision_worker.post_comment', side_effect=RuntimeError('502 Bad Gateway'))):
+            self.assertTrue(revise_pr(repo, pr, 'tok', state, max_attempts=2))
+            mock_check.assert_called_once_with('b', 'h2')
+            push_calls = [c.args for c in mock_run.call_args_list if c.args[:2] == ('git', 'push')]
+            self.assertEqual(push_calls, [('git', 'push', 'origin', 'h2:refs/heads/fix/ok')])
+            self.assertEqual(state['14']['attempts'], 1)
+            self.assertEqual(state['14']['last_head'], 'h1')
+            self.assertEqual(state['14']['pushed_head'], 'h2')
+            self.assertFalse(state['14']['escalated'])
