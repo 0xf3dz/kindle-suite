@@ -279,6 +279,8 @@ local hit = runSearch("  ICE  ", false)
 assert(hit.text == "Search: ice" and #hit.sub_item_table == 1 and hit.sub_item_table[1].text == "ICE")
 hit = runSearch("HENRY", false)
 assert(hit.text == "Search: henry" and #hit.sub_item_table == 1 and hit.sub_item_table[1].text == "Case")
+hit = runSearch("cHaT", false)
+assert(hit.text == "Search: chat" and #hit.sub_item_table == 1 and hit.sub_item_table[1].text == "Chatsubo")
 hit = runSearch("chiba.", false)
 assert(hit.text == "Search: chiba." and #hit.sub_item_table == 1 and hit.sub_item_table[1].text == "Chatsubo")
 if ok_utf8 then
