@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import subprocess
 import tempfile
@@ -28,6 +29,14 @@ class Feed(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'application/rss+xml')
         self.end_headers()
+        if self.path == '/empty':
+            return
+        if self.path == '/non-feed':
+            self.wfile.write(b'<root><status>ok</status></root>')
+            return
+        if self.path == '/quiet-rss':
+            self.wfile.write(b'<rss version="2.0"><channel><title>Quiet</title></channel></rss>')
+            return
         published = formatdate(usegmt=True)
         self.wfile.write(f'''<rss version="2.0"><channel><title>Local news</title>
           <item><title>Storms off the coast</title><link>https://example.org/storm</link>
@@ -68,6 +77,296 @@ class Suite(unittest.TestCase):
         for section in cfg.sections:
             self.assertTrue(section.feeds)
             self.assertGreater(section.max_items, 0)
+
+    def test_unnamed_feed_extraction_report_omits_article_credentials(self):
+        import httpx
+
+        from brief.cli import _open_pinned_parent_dir, _write_health_report_fd
+        from brief.fetch import _extract_web_article
+
+        url = 'https://privateuser:privatepass@example.org/article'
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, text='<p>Article</p>'))
+        with tempfile.TemporaryDirectory() as tmp, httpx.Client(transport=transport) as client:
+            health_path = (Path(tmp) / 'health.json').resolve()
+            for error, expected in [(None, 'EmptyExtractionError'), (ValueError(url), 'ValueError')]:
+                with self.subTest(error_class=expected):
+                    diagnostics = []
+                    with patch('brief.fetch.trafilatura.extract', return_value=None, side_effect=error):
+                        _extract_web_article(
+                            client, url, source='', section='local', diagnostics=diagnostics,
+                        )
+                    fd = _open_pinned_parent_dir(health_path)
+                    try:
+                        _write_health_report_fd(fd, health_path.name, {'failures': diagnostics})
+                    finally:
+                        os.close(fd)
+                    raw_health = health_path.read_text()
+                    self.assertNotIn('privateuser', raw_health)
+                    self.assertNotIn('privatepass', raw_health)
+                    failure, = json.loads(raw_health)['failures']
+                    self.assertEqual(failure['error_class'], expected)
+                    self.assertEqual(failure['source'], 'example.org')
+                    self.assertEqual(failure['key'], 'extract:local:example.org')
+
+    def test_health_report_rejects_missing_state_path_nesting(self):
+        for state, health, expected in [
+            ('state.json', 'state.json/health.json', '--health-out conflicts'),
+            ('state.json', 'STATE.JSON', '--health-out conflicts'),
+            ('state.json', 'STATE.JSON/health.json', '--health-out conflicts'),
+            ('history/state.json', 'history', '--health-out conflicts'),
+            ('state.json', 'state.json/../health.json', ".."),
+        ]:
+            with self.subTest(state=state, health=health), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                command = ['kindle-brief', 'build', '--dry-run', '--health-out', health]
+                if state != 'state.json':
+                    command.extend(['--state', state])
+                result = subprocess.run(
+                    command, cwd=folder, capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertFalse((folder / state).exists())
+                self.assertFalse((folder / health).exists())
+                self.assertFalse((folder / 'health.json').exists())
+        # Dangling default out/ symlink ancestor (--health-out data when out -> data/books) must leave data absent.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'sources.yaml').write_text('sections: [invalid: yaml: :\n')
+            (folder / 'out').symlink_to('data/books')
+            res = subprocess.run(
+                ['kindle-brief', 'build', '--dry-run', '--health-out', 'data'],
+                cwd=folder, capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('--health-out conflicts', res.stderr)
+            self.assertFalse((folder / 'data').exists())
+        # Missing-state bind-mount alias (distinct paths sharing directory inode) must be rejected before mkdir/write.
+        from brief.cli import _run_build, _stat_id
+        with tempfile.TemporaryDirectory() as tmp:
+            mount_a = (Path(tmp) / 'mount_a').resolve()
+            mount_b = (Path(tmp) / 'mount_b').resolve()
+            mount_a.mkdir()
+            mount_b.mkdir()
+            shared_id = _stat_id(mount_a)
+            real_stat = _stat_id
+
+            def aliased_stat(p, *, follow=True):
+                if p is not None and Path(p).resolve() == mount_b:
+                    return shared_id
+                return real_stat(p, follow=follow)
+
+            with patch('brief.cli._stat_id', side_effect=aliased_stat):
+                for bad_health in (mount_b / 'state.json', mount_b / 'state.json' / 'health.json'):
+                    with self.assertRaisesRegex(ValueError, '--health-out conflicts'):
+                        _run_build(
+                            config_path=mount_a / 'sources.yaml', state_path=mount_a / 'state.json',
+                            output_path=mount_a / 'o.epub', ignore_state=True, save_state=False, send=False,
+                            health_out=bad_health,
+                        )
+            self.assertFalse((mount_a / 'state.json').exists())
+            self.assertFalse((mount_b / 'state.json').exists())
+
+    def test_fetch_section_items_feed_stats_without_diagnostics(self):
+        from datetime import datetime, timezone
+
+        import httpx
+        from brief.config import BriefConfig, FeedConfig, SectionConfig
+        from brief.fetch import fetch_section_items
+
+        def handler(request):
+            if request.url.path == '/fail':
+                return httpx.Response(500, text='boom')
+            return httpx.Response(200, text='<rss version="2.0"><channel><title>Quiet</title></channel></rss>')
+
+        sec = SectionConfig(
+            id='local', title='Local', mode='lead',
+            feeds=[
+                FeedConfig(name='Fail Feed', url='https://example.org/fail'),
+                FeedConfig(name='Quiet Feed', url='https://example.org/quiet'),
+            ],
+        )
+        stats = {}
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            items = fetch_section_items(
+                client, BriefConfig(), sec, datetime.now(tz=timezone.utc), set(), feed_stats=stats,
+            )
+        self.assertEqual(items, [])
+        self.assertFalse(stats['feed:local:Fail Feed']['ok'])
+        self.assertTrue(stats['feed:local:Quiet Feed']['ok'])
+        self.assertEqual(stats['feed:local:Quiet Feed']['items'], 0)
+
+    def test_brief_health_report_captures_success_and_feed_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            health_path = folder / 'health.json'
+            env_path = folder / 'custom.env'
+            env_path.write_text('SMTP_FROM=custom@example.org\n')
+            env = dict(PATH=os.environ['PATH'], NO_PROXY='*')
+            with serve(ThreadingHTTPServer(('127.0.0.1', 0), Feed)) as url:
+                config = {
+                    'title': 'Health Gazette',
+                    'weather': {'enabled': False},
+                    'surf': {'enabled': False},
+                    'sections': [{
+                        'id': 'local',
+                        'title': 'Local',
+                        'mode': 'lead',
+                        'feeds': [
+                            {'name': 'Good Wire', 'url': url},
+                            {'name': 'Quiet RSS', 'url': url + '/quiet-rss'},
+                            {'name': 'Empty 200', 'url': url + '/empty'},
+                            {'name': 'Non Feed XML', 'url': url + '/non-feed'},
+                            {'name': 'Broken Wire',
+                             'url': 'http://user:secretpass@127.0.0.1:1/bad.xml?api_key=TOPSECRET'},
+                        ],
+                    }],
+                }
+                (folder / 'sources.yaml').write_text(yaml.safe_dump(config))
+                subprocess.run(
+                    ['kindle-brief', 'build', '--dry-run', '--env-file', str(env_path),
+                     '--out', 'out.epub', '--health-out', str(health_path)],
+                    cwd=folder, env=env, check=True, timeout=30,
+                )
+            raw_health = health_path.read_text()
+            self.assertNotIn('secretpass', raw_health)
+            self.assertNotIn('TOPSECRET', raw_health)
+            report = json.loads(raw_health)
+            self.assertTrue(report['ok'])
+            self.assertEqual(report['total_items'], 1)
+            self.assertIsNone(report['fatal_error'])
+            self.assertEqual(report['feeds']['feed:local:Good Wire']['items'], 2)
+            self.assertTrue(report['feeds']['feed:local:Good Wire']['ok'])
+            self.assertTrue(report['feeds']['feed:local:Quiet RSS']['ok'])
+            self.assertEqual(report['feeds']['feed:local:Quiet RSS']['items'], 0)
+            self.assertFalse(report['feeds']['feed:local:Empty 200']['ok'])
+            self.assertFalse(report['feeds']['feed:local:Non Feed XML']['ok'])
+            self.assertFalse(report['feeds']['feed:local:Broken Wire']['ok'])
+            failures_by_key = {item['key']: item for item in report['failures']}
+            self.assertEqual(
+                set(failures_by_key),
+                {'feed:local:Empty 200', 'feed:local:Non Feed XML', 'feed:local:Broken Wire'},
+            )
+            self.assertEqual(failures_by_key['feed:local:Empty 200']['error_class'], 'EmptyFeedError')
+            self.assertEqual(failures_by_key['feed:local:Non Feed XML']['error_class'], 'UnrecognizedFeedError')
+            self.assertNotIn('error', failures_by_key['feed:local:Broken Wire'])
+            self.assertNotIn('url', failures_by_key['feed:local:Broken Wire'])
+            self.assertIn('error_class', failures_by_key['feed:local:Broken Wire'])
+            # --health-out colliding with state.json or default EPUB (even on malformed config) must not clobber.
+            state_file = folder / 'state.json'
+            state_file.write_text('{"issue_number": 9, "seen": {}}\n')
+            bad_run = subprocess.run(
+                ['kindle-brief', 'build', '--dry-run', '--state', str(state_file),
+                 '--health-out', str(state_file)],
+                cwd=folder, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(bad_run.returncode, 0)
+            self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
+            out_dir = folder / 'out'
+            out_dir.mkdir()
+            existing_epub = out_dir / 'Daily-Brief-2026-12-26.epub'
+            existing_epub.write_bytes(b'PK\x03\x04EXISTING_EPUB_BYTES')
+            backing_book = folder / 'book.data'
+            backing_book.write_bytes(b'PK\x03\x04BACKING_BOOK_BYTES')
+            linked_epub = out_dir / 'Daily-Brief-2026-12-27.epub'
+            linked_epub.symlink_to(backing_book)
+            (folder / 'sources.yaml').write_text('sections: [invalid: yaml: :\n')
+            for target in (existing_epub, linked_epub, backing_book):
+                bad_epub_run = subprocess.run(
+                    ['kindle-brief', 'build', '--dry-run', '--health-out', str(target)],
+                    cwd=folder, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(bad_epub_run.returncode, 0)
+            self.assertEqual(existing_epub.read_bytes(), b'PK\x03\x04EXISTING_EPUB_BYTES')
+            self.assertEqual(backing_book.read_bytes(), b'PK\x03\x04BACKING_BOOK_BYTES')
+            # Leaf symlink AND parent directory swap after validation must not overwrite state.json.
+            from brief.cli import _ensure_distinct_health_path, _open_pinned_parent_dir, _write_health_report_fd
+            mid_health = folder / 'late-health.json'
+            validated = _ensure_distinct_health_path(mid_health, [state_file], reserve_default_out=False)
+            dir_fd = _open_pinned_parent_dir(validated)
+            try:
+                mid_health.symlink_to(state_file)
+                _write_health_report_fd(dir_fd, validated.name, {'ok': True})
+            finally:
+                os.close(dir_fd)
+            self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
+            self.assertFalse(mid_health.is_symlink())
+            self.assertEqual(json.loads(mid_health.read_text()), {'ok': True})
+            reports_health = folder / 'reports' / 'state.json'
+            validated_rep = _ensure_distinct_health_path(reports_health, [state_file], reserve_default_out=False)
+            rep_fd = _open_pinned_parent_dir(validated_rep)
+            try:
+                (folder / 'reports').rename(folder / 'reports.orig')
+                (folder / 'reports').symlink_to(folder)
+                _write_health_report_fd(rep_fd, validated_rep.name, {'ok': True})
+            finally:
+                os.close(rep_fd)
+            self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
+            self.assertEqual(json.loads((folder / 'reports.orig' / 'state.json').read_text()), {'ok': True})
+            # Existing directory or FIFO --health-out is rejected before build/delivery, preserving target and state.
+            import stat
+            existing_dir = folder / 'existing_dir'
+            existing_dir.mkdir()
+            fifo_path = folder / 'health.fifo'
+            os.mkfifo(fifo_path)
+            for non_reg in (existing_dir, fifo_path):
+                res = subprocess.run(
+                    ['kindle-brief', 'run', '--state', str(state_file), '--health-out', str(non_reg)],
+                    cwd=folder, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn('regular file', res.stderr)
+            self.assertTrue(existing_dir.is_dir())
+            self.assertTrue(stat.S_ISFIFO(os.lstat(fifo_path).st_mode))
+            self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
+            # Filesystem alias (hardlink / case-insensitive / bind-mount) of state.json is rejected without clobbering.
+            alias_path = folder / 'STATE_ALIAS.json'
+            os.link(state_file, alias_path)
+            alias_res = subprocess.run(
+                ['kindle-brief', 'build', '--dry-run', '--state', str(state_file), '--health-out', str(alias_path)],
+                cwd=folder, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(alias_res.returncode, 0)
+            self.assertIn('--health-out conflicts', alias_res.stderr)
+            self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
+            # Denied temp-file reservation fails before delivery/state.save, and write error preserves build error.
+            from brief.cli import _run_build
+            with (patch('brief.cli._reserve_health_temp', side_effect=PermissionError('read-only')),
+                  patch('brief.cli.send_epub_to_kindle') as mock_send,
+                  patch('brief.cli.StateStore.save') as mock_save):
+                with self.assertRaises(PermissionError):
+                    _run_build(
+                        config_path=folder / 'sources.yaml', state_path=state_file, output_path=folder / 'o.epub',
+                        ignore_state=False, save_state=True, send=True, health_out=folder / 'ro-health.json',
+                    )
+                mock_send.assert_not_called()
+                mock_save.assert_not_called()
+            with (patch('brief.cli.load_config', side_effect=RuntimeError('orig-build-boom')),
+                  patch('brief.cli.os.replace', side_effect=OSError('disk-full'))):
+                with self.assertRaisesRegex(RuntimeError, 'orig-build-boom'):
+                    _run_build(
+                        config_path=folder / 'sources.yaml', state_path=state_file, output_path=folder / 'o.epub',
+                        ignore_state=True, save_state=False, send=False, health_out=folder / 'err-health.json',
+                    )
+            self.assertEqual(list(folder.glob('.health-*.tmp')), [])
+            # Unreadable .env during build/run replaces a previous healthy report with a sanitized fatal report.
+            prev_health = folder / 'prev-health.json'
+            prev_health.write_text('{"ok": true}\n')
+            with (patch('brief.cli.load_dotenv_if_present', side_effect=OSError('unreadable secret.env')),
+                  patch('brief.cli.send_epub_to_kindle') as mock_send,
+                  patch('brief.cli.StateStore.save') as mock_save):
+                with self.assertRaises(OSError):
+                    _run_build(
+                        config_path=folder / 'sources.yaml', state_path=state_file, output_path=folder / 'o.epub',
+                        ignore_state=False, save_state=True, send=True,
+                        health_out=prev_health, env_path=folder / '.env',
+                    )
+                mock_send.assert_not_called()
+                mock_save.assert_not_called()
+            fatal_rep = json.loads(prev_health.read_text())
+            self.assertFalse(fatal_rep['ok'])
+            self.assertEqual(fatal_rep['fatal_error']['error_class'], 'OSError')
+            self.assertNotIn('secret.env', prev_health.read_text())
 
     def test_brief_to_mail_and_kindle(self):
         asyncio.run(self.with_inbox())

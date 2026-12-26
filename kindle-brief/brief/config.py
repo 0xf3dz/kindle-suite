@@ -103,7 +103,14 @@ def load_config(path: Path) -> BriefConfig:
     )
 
     sections: list[SectionConfig] = []
+    seen_sections: set[str] = set()
+    seen_composite_feeds: set[str] = set()
     for sec in raw.get("sections", []):
+        sec_id = str(sec["id"])
+        if sec_id in seen_sections:
+            raise ValueError(f"Duplicate section id: {sec_id!r}")
+        seen_sections.add(sec_id)
+
         mode = sec["mode"]
         if mode not in ("lead", "links", "full_rss", "full_web"):
             raise ValueError(f"Unsupported section mode: {mode!r}")
@@ -112,29 +119,39 @@ def load_config(path: Path) -> BriefConfig:
         if sort_by not in ("published", "score"):
             raise ValueError(f"Unsupported sort_by mode: {sort_by!r}")
 
-        feeds = [
-            FeedConfig(
-                name=str(f["name"]),
-                url=str(f["url"]),
-                max_items=int(f.get("max_items", 5)),
-                max_age_hours=(
-                    int(f["max_age_hours"]) if f.get("max_age_hours") is not None else None
-                ),
-                url_contains=(
-                    str(f["url_contains"]) if f.get("url_contains") is not None else None
-                ),
-                stop_before_heading=(
-                    str(f["stop_before_heading"])
-                    if f.get("stop_before_heading") is not None
-                    else None
-                ),
+        feeds: list[FeedConfig] = []
+        seen_feeds: set[str] = set()
+        for f in sec.get("feeds", []):
+            feed_name = str(f["name"])
+            if feed_name in seen_feeds:
+                raise ValueError(f"Duplicate feed name {feed_name!r} in section {sec_id!r}")
+            seen_feeds.add(feed_name)
+            composite = f"feed:{sec_id}:{feed_name}"
+            if composite in seen_composite_feeds:
+                raise ValueError(f"Duplicate composite feed key: {composite!r}")
+            seen_composite_feeds.add(composite)
+            feeds.append(
+                FeedConfig(
+                    name=feed_name,
+                    url=str(f["url"]),
+                    max_items=int(f.get("max_items", 5)),
+                    max_age_hours=(
+                        int(f["max_age_hours"]) if f.get("max_age_hours") is not None else None
+                    ),
+                    url_contains=(
+                        str(f["url_contains"]) if f.get("url_contains") is not None else None
+                    ),
+                    stop_before_heading=(
+                        str(f["stop_before_heading"])
+                        if f.get("stop_before_heading") is not None
+                        else None
+                    ),
+                )
             )
-            for f in sec.get("feeds", [])
-        ]
 
         sections.append(
             SectionConfig(
-                id=str(sec["id"]),
+                id=sec_id,
                 title=str(sec["title"]),
                 mode=mode,
                 feeds=feeds,
