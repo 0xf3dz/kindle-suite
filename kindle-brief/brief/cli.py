@@ -3,8 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import sys
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -27,19 +27,44 @@ def _default_output_path(tz_name: str, out_dir: Path, now_utc: datetime) -> Path
     return out_dir / f"Daily-Brief-{iso_date}.epub"
 
 
-def _write_health_report(health_out: Path | None, report: dict) -> None:
-    if health_out is None:
+def _open_pinned_parent_dir(resolved_target: Path) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open(resolved_target.anchor or "/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in resolved_target.parent.parts[1:]:
+            try:
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+    return cur_fd
+
+
+def _write_health_report_fd(dir_fd: int | None, leaf_name: str, report: dict) -> None:
+    if dir_fd is None:
         return
-    # Use the already-validated destination directly; os.replace atomically replaces a leaf symlink
-    # without following it or modifying its target.
-    health_out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        "w", dir=health_out.parent, delete=False, encoding="utf-8"
-    ) as handle:
-        json.dump(report, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-        temp_name = handle.name
-    os.replace(temp_name, health_out)
+    tmp_name = f".health-{os.getpid()}-{secrets.token_hex(8)}.tmp"
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    tmp_fd = os.open(tmp_name, open_flags, 0o600, dir_fd=dir_fd)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
 
 
 def _dedupe_failures(diagnostics: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -105,6 +130,8 @@ def _run_build(
         [config_path, state_path, env_path, output_path],
         reserve_default_out=output_path is None,
     )
+    health_dir_fd = _open_pinned_parent_dir(write_health) if write_health is not None else None
+    health_leaf = write_health.name if write_health is not None else ""
     now_utc = datetime.now(tz=timezone.utc)
     diagnostics: list[dict[str, object]] = []
     feed_stats: dict[str, dict[str, object]] = {}
@@ -230,9 +257,14 @@ def _run_build(
         report["fatal_error"] = fatal
         raise
     finally:
-        report["feeds"] = feed_stats
-        report["failures"] = _dedupe_failures(diagnostics)
-        _write_health_report(write_health, report)
+        try:
+            if write_health is not None and health_dir_fd is not None:
+                report["feeds"] = feed_stats
+                report["failures"] = _dedupe_failures(diagnostics)
+                _write_health_report_fd(health_dir_fd, health_leaf, report)
+        finally:
+            if health_dir_fd is not None:
+                os.close(health_dir_fd)
 
 
 def main(argv: list[str] | None = None) -> int:

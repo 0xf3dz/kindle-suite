@@ -206,15 +206,30 @@ class Suite(unittest.TestCase):
                 self.assertNotEqual(bad_epub_run.returncode, 0)
             self.assertEqual(existing_epub.read_bytes(), b'PK\x03\x04EXISTING_EPUB_BYTES')
             self.assertEqual(backing_book.read_bytes(), b'PK\x03\x04BACKING_BOOK_BYTES')
-            # Leaf symlink created between validation and _write_health_report must not overwrite state.json.
-            from brief.cli import _ensure_distinct_health_path, _write_health_report
+            # Leaf symlink AND parent directory swap after validation must not overwrite state.json.
+            from brief.cli import _ensure_distinct_health_path, _open_pinned_parent_dir, _write_health_report_fd
             mid_health = folder / 'late-health.json'
             validated = _ensure_distinct_health_path(mid_health, [state_file], reserve_default_out=False)
-            mid_health.symlink_to(state_file)
-            _write_health_report(validated, {'ok': True})
+            dir_fd = _open_pinned_parent_dir(validated)
+            try:
+                mid_health.symlink_to(state_file)
+                _write_health_report_fd(dir_fd, validated.name, {'ok': True})
+            finally:
+                os.close(dir_fd)
             self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
             self.assertFalse(mid_health.is_symlink())
             self.assertEqual(json.loads(mid_health.read_text()), {'ok': True})
+            reports_health = folder / 'reports' / 'state.json'
+            validated_rep = _ensure_distinct_health_path(reports_health, [state_file], reserve_default_out=False)
+            rep_fd = _open_pinned_parent_dir(validated_rep)
+            try:
+                (folder / 'reports').rename(folder / 'reports.orig')
+                (folder / 'reports').symlink_to(folder)
+                _write_health_report_fd(rep_fd, validated_rep.name, {'ok': True})
+            finally:
+                os.close(rep_fd)
+            self.assertEqual(state_file.read_text(), '{"issue_number": 9, "seen": {}}\n')
+            self.assertEqual(json.loads((folder / 'reports.orig' / 'state.json').read_text()), {'ok': True})
 
     def test_brief_to_mail_and_kindle(self):
         asyncio.run(self.with_inbox())
