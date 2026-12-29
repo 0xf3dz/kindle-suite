@@ -4,8 +4,8 @@ Personal toolkit for Kindle and KOReader — building daily news editions, offli
 
 | Component | Location | What it does |
 | --- | --- | --- |
-| [Kindle Brief](#kindle-brief) | `kindle-brief/` | Builds a daily newspaper-style EPUB from RSS/web feeds, BOM/Open-Meteo weather, and surf forecasts, with optional Send-to-Kindle SMTP delivery. |
-| [Book Glossary](#book-glossary) | `glossary/`, `koreader/` | Generates spoiler-aware offline book glossaries and delivers them with the EPUB to a custom KOReader Lua plugin over SSH, plus an optional live Wi-Fi lookup server. |
+| [Kindle Brief](#kindle-brief) | `kindle-brief/`, `koreader/dailybrief.koplugin/` | Builds a daily newspaper-style EPUB from RSS/web feeds, BOM/Open-Meteo weather, and surf forecasts, auto-synced into KOReader (`/mnt/us/news/`) over HTTPS (or optional SMTP). |
+| [Book Glossary](#book-glossary) | `glossary/`, `koreader/bookglossary.koplugin/` | Generates spoiler-aware offline book glossaries and delivers them with the EPUB to a custom KOReader Lua plugin over SSH, plus an optional live Wi-Fi lookup server. |
 | [EPUB to AZW3](#epub-to-azw3) | `app.py`, `setup`, `run` | Local-network macOS converter (pinned Calibre 8.5.0) with a minimal keyboard UI for downloading AZW3 books on Kindle over Wi-Fi. |
 | [Autonomous CI & Self-Healing](#autonomous-ci--self-healing) | `ops/`, `.github/workflows/` | Zero-dependency Go binary (`kindle-ops`) for parallel cold AI PR reviews, bounded auto-revisions, and self-healing feed/weather PRs, paired with GHCR-cached offline Docker E2E. |
 
@@ -17,11 +17,19 @@ Builds a clean, ad-free daily EPUB directly from publisher RSS/Atom feeds, web a
 
 ```sh
 cd kindle-brief
-uv run --locked kindle-brief build --dry-run   # preview EPUB in out/ without sending email
-uv run --locked kindle-brief run               # build and send via SMTP (.env)
+uv run --locked kindle-brief build --dry-run                       # preview EPUB in out/
+uv run --locked kindle-brief build --out-dir ~/issues --keep-issues 7  # build for KOReader sync
+uv run --locked kindle-brief run                                   # optional Send-to-Kindle SMTP
 ```
 
-Configure feeds, budgets, and timezone in `kindle-brief/sources.yaml` and SMTP credentials in `.env` (see `.env.example`, kept outside Git in production via `--env-file`, `--state`, and `--health-out`).
+To deliver editions straight into KOReader's `/mnt/us/news/` folder over Wi-Fi (no Amazon email):
+
+```sh
+BRIEF_TOKEN=<secret> kindle-ops serve-brief --port 8792 --dir ~/.local/share/kindle-brief/issues
+BRIEF_TOKEN=<secret> kindle-ops install-brief --url https://your-host/brief --host kindle --dir /mnt/us/news --keep 7
+```
+
+`dailybrief.koplugin` verifies TLS SANs and SHA-256 checksums, writes EPUBs atomically into `/mnt/us/news/`, prunes older issues, and also adds a manual **Sync Daily Brief** item under Tools. Configure feeds, budgets, and timezone in `kindle-brief/sources.yaml` (keeping state, health, and tokens outside Git via `--env-file`, `--state`, and `--health-out`).
 
 ## Book Glossary
 

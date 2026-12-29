@@ -282,7 +282,7 @@ class Suite(unittest.TestCase):
             # Leaf symlink AND parent directory swap after validation must not overwrite state.json.
             from brief.cli import _ensure_distinct_health_path, _open_pinned_parent_dir, _write_health_report_fd
             mid_health = folder / 'late-health.json'
-            validated = _ensure_distinct_health_path(mid_health, [state_file], reserve_default_out=False)
+            validated = _ensure_distinct_health_path(mid_health, [state_file], reserve_out_dir=None)
             dir_fd = _open_pinned_parent_dir(validated)
             try:
                 mid_health.symlink_to(state_file)
@@ -293,7 +293,7 @@ class Suite(unittest.TestCase):
             self.assertFalse(mid_health.is_symlink())
             self.assertEqual(json.loads(mid_health.read_text()), {'ok': True})
             reports_health = folder / 'reports' / 'state.json'
-            validated_rep = _ensure_distinct_health_path(reports_health, [state_file], reserve_default_out=False)
+            validated_rep = _ensure_distinct_health_path(reports_health, [state_file], reserve_out_dir=None)
             rep_fd = _open_pinned_parent_dir(validated_rep)
             try:
                 (folder / 'reports').rename(folder / 'reports.orig')
@@ -367,6 +367,53 @@ class Suite(unittest.TestCase):
             self.assertFalse(fatal_rep['ok'])
             self.assertEqual(fatal_rep['fatal_error']['error_class'], 'OSError')
             self.assertNotIn('secret.env', prev_health.read_text())
+
+    def test_brief_out_dir_and_keep_issues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            issues_dir = folder / 'issues'
+            issues_dir.mkdir()
+            old_1 = issues_dir / 'Daily-Brief-2020-01-01.epub'
+            old_2 = issues_dir / 'Daily-Brief-2020-01-02.epub'
+            keep_other = issues_dir / 'Keep-Me.epub'
+            linked = issues_dir / 'Daily-Brief-2019-12-31.epub'
+            backing = folder / 'backing.epub'
+            for p, data in [(old_1, b'old1'), (old_2, b'old2'), (keep_other, b'note'), (backing, b'sym')]:
+                p.write_bytes(data)
+            linked.symlink_to(backing)
+
+            env = dict(PATH=os.environ['PATH'], NO_PROXY='*')
+            with serve(ThreadingHTTPServer(('127.0.0.1', 0), Feed)) as url:
+                config = {
+                    'title': 'KOReader Gazette',
+                    'weather': {'enabled': False},
+                    'surf': {'enabled': False},
+                    'sections': [{'id': 'local', 'title': 'Local', 'mode': 'lead',
+                                  'feeds': [{'name': 'Wire', 'url': url}]}],
+                }
+                (folder / 'sources.yaml').write_text(yaml.safe_dump(config))
+                # --health-out inside --out-dir must be rejected.
+                bad = subprocess.run(
+                    ['kindle-brief', 'build', '--out-dir', str(issues_dir),
+                     '--health-out', str(issues_dir / 'health.json')],
+                    cwd=folder, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn('--health-out conflicts', bad.stderr)
+
+                # Build into --out-dir with --keep-issues 2 prunes old_1 while keeping newest 2 + unrelated/symlink.
+                subprocess.run(
+                    ['kindle-brief', 'build', '--out-dir', str(issues_dir), '--keep-issues', '2',
+                     '--state', str(folder / 'state.json'), '--health-out', str(folder / 'health.json')],
+                    cwd=folder, env=env, check=True, timeout=30,
+                )
+            built = sorted(p.name for p in issues_dir.glob('Daily-Brief-*.epub') if not p.is_symlink())
+            self.assertEqual(len(built), 2)
+            self.assertNotIn('Daily-Brief-2020-01-01.epub', built)
+            self.assertIn('Daily-Brief-2020-01-02.epub', built)
+            self.assertTrue(keep_other.exists())
+            self.assertTrue(linked.is_symlink())
+            self.assertEqual(list(issues_dir.glob('.*.tmp')), [])
 
     def test_brief_to_mail_and_kindle(self):
         asyncio.run(self.with_inbox())

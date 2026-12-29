@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import stat
 import sys
@@ -99,13 +100,40 @@ def _assert_regular_or_missing_leaf(
         raise ValueError(f"--health-out aliases a protected target path: {original}")
 
 
+_ISSUE_NAME_RE = re.compile(r"^Daily-Brief-\d{4}-\d{2}-\d{2}\.epub$")
+
+
+def _prune_old_issues(out_dir: Path, keep: int, preserve: Path | None = None) -> None:
+    if keep <= 0 or not out_dir.is_dir():
+        return
+    issues: list[Path] = []
+    for entry in out_dir.iterdir():
+        if not _ISSUE_NAME_RE.fullmatch(entry.name):
+            continue
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            issues.append(entry)
+    issues.sort(key=lambda p: p.name, reverse=True)
+    preserve_name = preserve.name if preserve is not None else ""
+    for stale in issues[keep:]:
+        if stale.name == preserve_name:
+            continue
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
 def _collect_protected_ids(
-    protected_paths: list[Path | None], *, reserve_default_out: bool = False
+    protected_paths: list[Path | None], *, reserve_out_dir: Path | None = None
 ) -> set[tuple[int, int]]:
     ids: set[tuple[int, int]] = set()
     extras: list[Path] = []
-    if reserve_default_out:
-        out_res = Path("out").resolve()
+    if reserve_out_dir is not None:
+        out_res = reserve_out_dir.resolve()
         if out_res.is_dir():
             extras.extend(out_res.glob("*.epub"))
     for path in [p for p in protected_paths if p is not None] + extras:
@@ -179,7 +207,7 @@ def _ensure_distinct_health_path(
     health_out: Path | None,
     protected_paths: list[Path | None],
     *,
-    reserve_default_out: bool = False,
+    reserve_out_dir: Path | None = None,
 ) -> Path | None:
     if health_out is None:
         return None
@@ -193,10 +221,9 @@ def _ensure_distinct_health_path(
     if any(p.suffix.lower() == ".epub" for p in health_variants):
         raise ValueError(f"--health-out must not target an EPUB file: {health_out}")
     extra_protected: list[Path] = []
-    if reserve_default_out:
-        out_path = Path("out")
-        extra_protected.append(out_path)
-        out_res = out_path.resolve()
+    if reserve_out_dir is not None:
+        extra_protected.append(reserve_out_dir)
+        out_res = reserve_out_dir.resolve()
         if out_res.is_dir():
             for existing_epub in out_res.glob("*.epub"):
                 extra_protected.append(existing_epub)
@@ -219,29 +246,34 @@ def _run_build(
     config_path: Path,
     state_path: Path,
     output_path: Path | None,
+    out_dir: Path = Path("out"),
+    keep_issues: int = 0,
     ignore_state: bool,
     save_state: bool,
     send: bool,
     health_out: Path | None = None,
     env_path: Path | None = None,
 ) -> int:
+    if keep_issues < 0:
+        raise ValueError("--keep-issues must be non-negative")
+    reserve_dir = out_dir if output_path is None else None
     protected_base = [config_path, state_path, env_path, output_path]
     write_health = _ensure_distinct_health_path(
         health_out,
         protected_base,
-        reserve_default_out=output_path is None,
+        reserve_out_dir=reserve_dir,
     )
     health_dir_fd = _open_pinned_parent_dir(write_health) if write_health is not None else None
     health_leaf = write_health.name if write_health is not None else ""
     reserved_tmp: tuple[int, str] | None = None
     if health_dir_fd is not None and health_out is not None:
         try:
-            if output_path is None:
-                out_id = _stat_id(Path("out"), follow=True)
+            if reserve_dir is not None:
+                out_id = _stat_id(reserve_dir, follow=True)
                 dir_st = os.fstat(health_dir_fd)
                 if out_id is not None and (dir_st.st_dev, dir_st.st_ino) == out_id:
-                    raise ValueError(f"--health-out must not write inside default output directory: {health_out}")
-            protected_ids = _collect_protected_ids(protected_base, reserve_default_out=output_path is None)
+                    raise ValueError(f"--health-out must not write inside output directory: {health_out}")
+            protected_ids = _collect_protected_ids(protected_base, reserve_out_dir=reserve_dir)
             _assert_regular_or_missing_leaf(health_dir_fd, health_leaf, health_out, protected_ids)
             reserved_tmp = _reserve_health_temp(health_dir_fd)
         except BaseException:
@@ -275,7 +307,7 @@ def _run_build(
             load_dotenv_if_present(env_path)
         brief_cfg = load_config(config_path)
         target_path = output_path or _default_output_path(
-            brief_cfg.timezone, Path("out"), now_utc
+            brief_cfg.timezone, out_dir, now_utc
         )
         try:
             _ensure_distinct_health_path(health_out, [target_path])
@@ -358,6 +390,8 @@ def _run_build(
             state.record_issue(urls, now_utc)
             state.save()
             print(f"Updated {state_path} ({len(state.seen)} tracked URLs).")
+            if keep_issues > 0 and output_path is None:
+                _prune_old_issues(out_dir, keep_issues, preserve=target_path)
 
         report["ok"] = True
         return 0
@@ -385,7 +419,7 @@ def _run_build(
                 report["feeds"] = feed_stats
                 report["failures"] = _dedupe_failures(diagnostics)
                 final_ids = _collect_protected_ids(
-                    [*protected_base, target_path], reserve_default_out=output_path is None
+                    [*protected_base, target_path], reserve_out_dir=reserve_dir
                 )
                 try:
                     _write_health_report_fd(
@@ -429,6 +463,13 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--state", type=Path, default=Path("state.json"))
         p.add_argument("--env-file", type=Path, default=Path(".env"))
         p.add_argument("--out", type=Path, default=None)
+        p.add_argument("--out-dir", type=Path, default=Path("out"))
+        p.add_argument(
+            "--keep-issues",
+            type=int,
+            default=0,
+            help="Keep only the newest N Daily-Brief-*.epub files in --out-dir (0 keeps all)",
+        )
         p.add_argument("--health-out", type=Path, default=None)
         p.add_argument(
             "--ignore-state",
@@ -458,6 +499,8 @@ def main(argv: list[str] | None = None) -> int:
             config_path=args.config,
             state_path=args.state,
             output_path=args.out,
+            out_dir=args.out_dir,
+            keep_issues=args.keep_issues,
             ignore_state=args.ignore_state,
             save_state=not args.dry_run,
             send=False,
@@ -470,6 +513,8 @@ def main(argv: list[str] | None = None) -> int:
             config_path=args.config,
             state_path=args.state,
             output_path=args.out,
+            out_dir=args.out_dir,
+            keep_issues=args.keep_issues,
             ignore_state=args.ignore_state,
             save_state=not args.dry_run,
             send=not args.dry_run,
