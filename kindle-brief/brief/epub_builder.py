@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import html
 import math
+import os
+import secrets
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -478,5 +480,14 @@ def build_epub(
     book.spine = spine
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    epub.write_epub(str(output_path), book)
+    tmp_path = output_path.parent / f".{output_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    try:
+        epub.write_epub(str(tmp_path), book)
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
     return output_path

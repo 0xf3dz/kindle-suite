@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/0xf3dz/kindle-suite/ops/internal/briefserve"
 	"github.com/0xf3dz/kindle-suite/ops/internal/ghapi"
 	"github.com/0xf3dz/kindle-suite/ops/internal/gitutil"
 	"github.com/0xf3dz/kindle-suite/ops/internal/healer"
@@ -23,7 +24,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: kindle-ops <poll|review|revise|heal|publish|submit>")
+		fmt.Fprintln(os.Stderr, "usage: kindle-ops <poll|review|revise|heal|publish|submit|serve-brief|install-brief>")
 		os.Exit(2)
 	}
 	ctx := context.Background()
@@ -41,6 +42,10 @@ func main() {
 		err = cmdPublish(ctx)
 	case "submit":
 		err = cmdSubmit(ctx, os.Args[2:])
+	case "serve-brief":
+		err = cmdServeBrief(ctx, os.Args[2:])
+	case "install-brief":
+		err = cmdInstallBrief(ctx, os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", os.Args[1])
 		os.Exit(2)
@@ -405,5 +410,51 @@ func cmdSubmit(ctx context.Context, args []string) error {
 	}
 	fmt.Println(url)
 	fmt.Println("Submitted for Suite E2E and parallel VPS cold review.")
+	return nil
+}
+
+func cmdServeBrief(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("serve-brief", flag.ExitOnError)
+	home, _ := os.UserHomeDir()
+	defaultDir := filepath.Join(home, ".local", "share", "kindle-brief", "issues")
+	port := fs.Int("port", briefserve.DefaultPort, "Loopback port to listen on")
+	dir := fs.String("dir", defaultDir, "Directory containing Daily-Brief-YYYY-MM-DD.epub files")
+	_ = fs.Parse(args)
+
+	tok := strings.TrimSpace(os.Getenv("BRIEF_TOKEN"))
+	return briefserve.Serve(ctx, *port, *dir, tok)
+}
+
+func cmdInstallBrief(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("install-brief", flag.ExitOnError)
+	host := fs.String("host", "kindle", "SSH host alias for Kindle running KOReader")
+	rawURL := fs.String("url", "", "HTTPS base URL (e.g. https://YOUR-HOST/brief); requires BRIEF_TOKEN")
+	dir := fs.String("dir", "/mnt/us/news", "Target folder on Kindle under /mnt/us/")
+	keep := fs.Int("keep", 7, "Number of recent issues to keep on Kindle (0 keeps all)")
+	pluginDir := fs.String("plugin-dir", "", "Path to koreader/dailybrief.koplugin")
+	_ = fs.Parse(args)
+
+	pDir := *pluginDir
+	if pDir == "" {
+		if top, err := gitutil.Output(ctx, "", "rev-parse", "--show-toplevel"); err == nil && top != "" {
+			pDir = filepath.Join(top, "koreader", "dailybrief.koplugin")
+		} else {
+			pDir = filepath.Join("koreader", "dailybrief.koplugin")
+		}
+	}
+
+	var cfg *briefserve.PluginConfig
+	if strings.TrimSpace(*rawURL) != "" {
+		cfg = &briefserve.PluginConfig{
+			URL:   *rawURL,
+			Token: strings.TrimSpace(os.Getenv("BRIEF_TOKEN")),
+			Dir:   *dir,
+			Keep:  *keep,
+		}
+	}
+	if err := briefserve.InstallPlugin(ctx, *host, pDir, cfg, nil); err != nil {
+		return err
+	}
+	fmt.Printf("Installed dailybrief.koplugin on %s. Restart KOReader to load the plugin.\n", *host)
 	return nil
 }
